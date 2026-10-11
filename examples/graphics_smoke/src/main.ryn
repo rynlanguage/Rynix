@@ -4,6 +4,7 @@ use rynix::graphics
 use rynix::math
 use rynix::three_d
 use rynix::window
+use std::system
 
 fun main() -> i32 {
     mut window := window::Window::open(640, 480, "Rynix graphics smoke")
@@ -24,7 +25,12 @@ fun main() -> i32 {
         frames += 1
     }
     when first_w == (0 as u32) { return 20 }
-    when first_w != (640 as u32) || first_h != (480 as u32) { return 2 }
+    when system::os() == "windows" {
+        when first_w != (640 as u32) || first_h != (480 as u32) { return 2 }
+    } else {
+        // A Linux window manager may tile the window at a different size.
+        when first_w != window.width() || first_h != window.height() { return 2 }
+    }
 
     when !window.set_size(800, 600) { return 3 }
     mut resized_w: u32 = 0
@@ -39,8 +45,12 @@ fun main() -> i32 {
         frame.fill_circle(400, 300, 40, math::Color::PURPLE)
         frames += 1
     }
-    when resized_w != (800 as u32) || resized_h != (600 as u32) { return 4 }
-    when gpu.width() != (800 as u32) || gpu.height() != (600 as u32) { return 5 }
+    when system::os() == "windows" {
+        when resized_w != (800 as u32) || resized_h != (600 as u32) { return 4 }
+    } else {
+        when resized_w == 0 || resized_w != window.width() || resized_h != window.height() { return 4 }
+    }
+    when gpu.width() != resized_w || gpu.height() != resized_h { return 5 }
     window.close()
     echo "graphics smoke passed"
     return 0

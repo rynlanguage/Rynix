@@ -1,6 +1,8 @@
-// Native Windows windowing through Ryn's typed dynamic FFI.
-// Win32 ABI records and handles are private implementation details.
+// Native window facade through direct Win32/X11 system calls in Ryn.
+// Platform ABI records and handles are implementation details.
 use rynix::memory
+use rynix::linux_window
+use std::system
 type WideData = [u16; 128]
 type ClassData = [u16; 16]
 
@@ -256,6 +258,7 @@ extend MouseButton {
 #[drop(drop_window)]
 pub struct Window {
     state: *CloseState,
+    linux: *linux_window::LinuxWindowState,
     captured: bool,
     hidden_calls: u32,
     mouse_dx: i32,
@@ -315,6 +318,7 @@ fun user32_ready(user32: *u8) -> bool {
 
 fun inert_window(null_handle: *u8) -> Window {
     return Window {
+        linux: 0 as *linux_window::LinuxWindowState,
         state: 0 as *CloseState,
         captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0,
         handle: null_handle,
@@ -385,9 +389,11 @@ fun key_bit(w0: u64, w1: u64, w2: u64, w3: u64, code: u32) -> bool {
 }
 
 fun drop_window(window: Window) {
+    when !pointer_is_null(window.linux as *u8) { linux_window::x11_destroy(window.linux) return }
     restore_mouse(window.user32, window.handle, window.captured, window.hidden_calls)
     mut closed: bool = false
-    when !pointer_is_null(window.state as *u8) { closed = window.state.closed != (0 as u32) }
+    state := window.state
+    when !pointer_is_null(state as *u8) { closed = state.closed != (0 as u32) }
     when !closed && !pointer_is_null(window.handle) && !pointer_is_null(window.is_window) && !pointer_is_null(window.destroy_window) {
         is_window: IsWindowFn = window.is_window as IsWindowFn
         when is_window(window.handle) != (0 as i32) {
@@ -417,8 +423,16 @@ fun release_libraries(user32: *u8) {
 }
 
 extend Window {
-    // Creates a resizable Win32 window. Width and height describe the client area.
+    // Creates a resizable platform window. Width/height request the client size; the WM may override it.
     pub fun open(width: u32, height: u32, title: str) -> Window {
+        when system::os() == "linux" {
+            backend := linux_window::x11_open(width, height, title)
+            mut result := inert_window(0 as *u8)
+            result.linux = backend
+            result.state = backend as *CloseState
+            when !pointer_is_null(backend as *u8) { result.handle = backend as *u8 }
+            return result
+        }
         user32 := load_library("user32.dll")
         kernel32 := load_library("kernel32.dll")
         null_handle := load_symbol(user32, "RynixNullPointerSentinel")
@@ -447,7 +461,9 @@ extend Window {
         // IDC_ARROW is 32512. A null class cursor leaves the spinning startup ball.
         load_cursor: LoadCursorFn = load_symbol(user32, "LoadCursorW") as LoadCursorFn
         arrow := load_cursor(null_handle, 32512 as *u8)
-        mut class := WindowClass {
+        class_storage := memory::AbiStorage::new(sizeof(WindowClass))
+        class := class_storage.pointer as *WindowClass
+        *class = WindowClass {
             size: sizeof(WindowClass) as u32,
             style: 3,
             window_proc: procedure,
@@ -465,7 +481,7 @@ extend Window {
         get_last_error: GetLastErrorFn = load_symbol(kernel32, "GetLastError") as GetLastErrorFn
         set_last_error: SetLastErrorFn = load_symbol(kernel32, "SetLastError") as SetLastErrorFn
         set_last_error(0)
-        atom := register(&raw mut class)
+        atom := register(class)
         register_error := get_last_error()
         when atom == (0 as u16) && register_error != 1410 {
             release_libraries(user32)
@@ -504,6 +520,7 @@ extend Window {
         when !pointer_is_null(arrow) { set_cursor(arrow) }
         unload_library(kernel32)
         return Window {
+        linux: 0 as *linux_window::LinuxWindowState,
             state: state,
             captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0,
             handle: handle,
@@ -533,6 +550,7 @@ extend Window {
     // Waits until a thread message arrives or the timeout elapses, then pumps.
     // A plain sleep on this thread makes Windows keep the spinning busy cursor.
     pub fun poll_events_for(mut self, timeout_ms: u32) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_poll(self.linux, timeout_ms) }
         when !self.is_open() { self.release_mouse() return false }
         when !pointer_is_null(self.wait_message) {
             wait: MsgWaitFn = self.wait_message as MsgWaitFn
@@ -544,6 +562,7 @@ extend Window {
     // Pumps every message for this thread. The window filter stays null so WM_QUIT is not skipped.
     // Key and button edges come from the pumped messages; held state is sampled once afterwards.
     pub fun poll_events(mut self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_poll(self.linux, 0) }
         self.mouse_dx = 0
         self.mouse_dy = 0
         when !self.is_open() { self.release_mouse() return false }
@@ -553,7 +572,9 @@ extend Window {
         peek: PeekMessageFn = self.peek_message as PeekMessageFn
         translate: TranslateMessageFn = self.translate_message as TranslateMessageFn
         dispatch: DispatchMessageFn = self.dispatch_message as DispatchMessageFn
-        mut message := Message {
+        message_storage := memory::AbiStorage::new(sizeof(Message))
+        message := message_storage.pointer as *Message
+        *message = Message {
             hwnd: self.null_pointer, message: 0, w_param: 0,
             l_param: 0, time: 0, point: Point { x: 0, y: 0 }, private: 0
         }
@@ -565,7 +586,7 @@ extend Window {
         self.lift1 = 0
         self.lift2 = 0
         self.lift3 = 0
-        while peek(&raw mut message, self.null_pointer, 0, 0, 1) != (0 as i32) {
+        while peek(message, self.null_pointer, 0, 0, 1) != (0 as i32) {
             when message.message == 18 { self.close() return false }
             when (message.hwnd == self.handle) {
                 when message.message == 8 || message.message == 31 { self.release_mouse() }
@@ -576,8 +597,8 @@ extend Window {
             code := message_key(message.message, message.w_param, message.l_param)
             repeat := (message.message == 256 || message.message == 260) && ((message.l_param as u64) & 1073741824) != 0
             when code != (0 as u32) && message.hwnd == self.handle && !repeat { self.record_edge(code, message_is_down(message.message)) }
-            translate(&raw mut message)
-            dispatch(&raw mut message)
+            translate(message)
+            dispatch(message)
         }
         self.sample_keys()
         when !self.is_open() || !self.is_focused() { self.release_mouse() }
@@ -620,6 +641,7 @@ extend Window {
 
     // True only when this particular window is foreground.
     pub fun is_focused(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_focused(self.linux) }
         when !self.is_open() || pointer_is_null(self.foreground_window) || pointer_is_null(self.window_thread) { return false }
         foreground: GetForegroundWindowFn = self.foreground_window as GetForegroundWindowFn
         thread_of: GetWindowThreadFn = self.window_thread as GetWindowThreadFn
@@ -633,6 +655,7 @@ extend Window {
     fun was_lifted(self, code: u32) -> bool => key_bit(self.lift0, self.lift1, self.lift2, self.lift3, code)
 
     pub fun is_open(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return !self.linux.closed }
         when pointer_is_null(self.state as *u8) { return false }
         when self.state.closed != (0 as u32) { return false }
         when pointer_is_null(self.handle) || pointer_is_null(self.is_window) { return false }
@@ -642,6 +665,7 @@ extend Window {
 
     // Destroys the native window now. Drop checks IsWindow, so this is not destroyed twice.
     pub fun close(mut self) {
+        when !pointer_is_null(self.linux as *u8) { linux_window::x11_close(self.linux) return }
         self.release_mouse()
         when self.is_open() {
             destroy: DestroyWindowFn = self.destroy_window as DestroyWindowFn
@@ -651,9 +675,11 @@ extend Window {
 
     fun read_mouse(mut self, input: *u8) {
         read: ReadRawFn = load_symbol(self.user32, "GetRawInputData") as ReadRawFn
-        mut packet := RawMouse { kind: 0, size: 0, device: 0 as *u8, parameter: 0, flags: 0, padding: 0, button_flags: 0, button_data: 0, buttons: 0, dx: 0, dy: 0, extra: 0 }
+        packet_storage := memory::AbiStorage::new(sizeof(RawMouse))
+        packet := packet_storage.pointer as *RawMouse
+        *packet = RawMouse { kind: 0, size: 0, device: 0 as *u8, parameter: 0, flags: 0, padding: 0, button_flags: 0, button_data: 0, buttons: 0, dx: 0, dy: 0, extra: 0 }
         mut size := sizeof(RawMouse) as u32
-        result := read(input, 268435459, &raw mut packet, &raw mut size, 24)
+        result := read(input, 268435459, packet, &raw mut size, 24)
         when result != sizeof(RawMouse) as u32 || packet.kind != (0 as u32) || (packet.flags & 1) != (0 as u16) { return }
         self.mouse_dx += packet.dx
         self.mouse_dy += packet.dy
@@ -669,11 +695,14 @@ extend Window {
     }
 
     pub fun capture_mouse(mut self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_capture_mouse(self.linux) }
         when !self.is_focused() { self.release_mouse() return false }
         when self.captured { return true }
         register: RegisterRawFn = load_symbol(self.user32, "RegisterRawInputDevices") as RegisterRawFn
-        mut device := RawDevice { page: 1, usage: 2, flags: 0, target: self.handle }
-        when register(&raw mut device, 1, sizeof(RawDevice) as u32) == (0 as i32) { return false }
+        device_storage := memory::AbiStorage::new(sizeof(RawDevice))
+        device := device_storage.pointer as *RawDevice
+        *device = RawDevice { page: 1, usage: 2, flags: 0, target: self.handle }
+        when register(device, 1, sizeof(RawDevice) as u32) == (0 as i32) { return false }
         capture: CaptureFn = load_symbol(self.user32, "SetCapture") as CaptureFn
         show: ShowCursorFn = load_symbol(self.user32, "ShowCursor") as ShowCursorFn
         capture(self.handle)
@@ -688,6 +717,7 @@ extend Window {
     }
 
     pub fun release_mouse(mut self) {
+        when !pointer_is_null(self.linux as *u8) { linux_window::x11_release_mouse(self.linux) return }
         restore_mouse(self.user32, self.handle, self.captured, self.hidden_calls)
         self.captured = false
         self.hidden_calls = 0
@@ -695,13 +725,14 @@ extend Window {
         self.mouse_dy = 0
     }
 
-    pub fun mouse_captured(self) -> bool => self.captured && self.is_open() && self.is_focused()
-    pub fun mouse_delta_x(self) -> i32 => self.mouse_dx
-    pub fun mouse_delta_y(self) -> i32 => self.mouse_dy
+    pub fun mouse_captured(self) -> bool { when !pointer_is_null(self.linux as *u8) { return self.linux.captured && linux_window::x11_focused(self.linux) } return self.captured && self.is_open() && self.is_focused() }
+    pub fun mouse_delta_x(self) -> i32 { when !pointer_is_null(self.linux as *u8) { return self.linux.dx } return self.mouse_dx }
+    pub fun mouse_delta_y(self) -> i32 { when !pointer_is_null(self.linux as *u8) { return self.linux.dy } return self.mouse_dy }
 
     pub fun native_handle(self) -> *u8 { return self.handle }
 
     pub fun width(self) -> u32 {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_width(self.linux) }
         when !self.is_open() { return 0 }
         get_rect: GetClientRectFn = self.client_rect as GetClientRectFn
         mut rect := Rect { left: 0, top: 0, right: 0, bottom: 0 }
@@ -710,6 +741,7 @@ extend Window {
     }
 
     pub fun height(self) -> u32 {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_height(self.linux) }
         when !self.is_open() { return 0 }
         get_rect: GetClientRectFn = self.client_rect as GetClientRectFn
         mut rect := Rect { left: 0, top: 0, right: 0, bottom: 0 }
@@ -718,6 +750,7 @@ extend Window {
     }
 
     pub fun set_size(self, width: u32, height: u32) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_set_size(self.linux, width, height) }
         when !self.is_open() || width == (0 as u32) || height == (0 as u32) { return false }
         adjust: AdjustWindowRectFn = self.adjust_rect as AdjustWindowRectFn
         set_position: SetWindowPosFn = self.set_window_pos as SetWindowPosFn
@@ -727,6 +760,7 @@ extend Window {
     }
 
     pub fun set_title(self, title: str) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_set_title(self.linux, title) }
         when !self.is_open() { return false }
         wide := encode_title(title)
         set_text: SetWindowTextFn = self.set_window_text as SetWindowTextFn
@@ -734,17 +768,18 @@ extend Window {
     }
 
     // Input reflects the state sampled by the last poll_events call.
-    pub fun key_down(self, key: KeyCode) -> bool => self.is_down(key.code)
+    pub fun key_down(self, key: KeyCode) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, key.code, 0) } return self.is_down(key.code) }
     // True when the last poll saw the key go down. Auto-repeat does not count again.
-    pub fun key_pressed(self, key: KeyCode) -> bool => self.was_hit(key.code)
+    pub fun key_pressed(self, key: KeyCode) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, key.code, 1) } return self.was_hit(key.code) }
     // True when the last poll saw the key go up. A tap within one frame is both pressed and released.
-    pub fun key_released(self, key: KeyCode) -> bool => self.was_lifted(key.code)
+    pub fun key_released(self, key: KeyCode) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, key.code, 2) } return self.was_lifted(key.code) }
 
-    pub fun mouse_down(self, button: MouseButton) -> bool => self.is_down(button.code)
-    pub fun mouse_pressed(self, button: MouseButton) -> bool => self.was_hit(button.code)
-    pub fun mouse_released(self, button: MouseButton) -> bool => self.was_lifted(button.code)
+    pub fun mouse_down(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 0) } return self.is_down(button.code) }
+    pub fun mouse_pressed(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 1) } return self.was_hit(button.code) }
+    pub fun mouse_released(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 2) } return self.was_lifted(button.code) }
 
     pub fun mouse_x(self) -> i32 {
+        when !pointer_is_null(self.linux as *u8) { return self.linux.mouse_x }
         when !self.is_open() { return 0 }
         get_cursor: GetCursorPosFn = self.cursor_pos as GetCursorPosFn
         to_client: ScreenToClientFn = self.screen_to_client as ScreenToClientFn
@@ -755,6 +790,7 @@ extend Window {
     }
 
     pub fun mouse_y(self) -> i32 {
+        when !pointer_is_null(self.linux as *u8) { return self.linux.mouse_y }
         when !self.is_open() { return 0 }
         get_cursor: GetCursorPosFn = self.cursor_pos as GetCursorPosFn
         to_client: ScreenToClientFn = self.screen_to_client as ScreenToClientFn

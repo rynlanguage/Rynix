@@ -1,0 +1,332 @@
+// Native Linux windowing implemented in Ryn through the system X11 ABI.
+// Each window owns its Display connection; polling one cannot consume another's events.
+use rynix::memory
+use rynix::file_data
+use std::time
+#[repr(C)]
+pub struct Event { pub words: [u64; 24] }
+#[repr(C)]
+struct XColor { pixel: u64, red: u16, green: u16, blue: u16, flags: u8, pad: u8 }
+type XlibOpenFn = extern "C" fun(*u8) -> *u8
+type XlibScreenFn = extern "C" fun(*u8) -> i32
+type XlibRootFn = extern "C" fun(*u8, i32) -> u64
+type XlibCreateFn = extern "C" fun(*u8, u64, i32, i32, u32, u32, u32, u64, u64) -> u64
+type XlibWindowFn = extern "C" fun(*u8, u64) -> i32
+type XlibDisplayFn = extern "C" fun(*u8) -> i32
+type XlibSyncFn = extern "C" fun(*u8, i32) -> i32
+type XlibSelectFn = extern "C" fun(*u8, u64, i64) -> i32
+type XlibAtomFn = extern "C" fun(*u8, *u8, i32) -> u64
+type XlibProtocolFn = extern "C" fun(*u8, u64, *u64, i32) -> i32
+type XlibEventFn = extern "C" fun(*u8, *Event) -> i32
+type XlibLookupFn = extern "C" fun(*Event, i32) -> u64
+type XlibFocusFn = extern "C" fun(*u8, *u64, *i32) -> i32
+type XlibGeometryFn = extern "C" fun(*u8, u64, *u64, *i32, *i32, *u32, *u32, *u32, *u32) -> i32
+type XlibResizeFn = extern "C" fun(*u8, u64, u32, u32) -> i32
+type XlibTitleFn = extern "C" fun(*u8, u64, *u8) -> i32
+type XlibPropertyFn = extern "C" fun(*u8, u64, u64, u64, i32, i32, *u8, i32) -> i32
+type XlibGrabFn = extern "C" fun(*u8, u64, i32, u32, i32, i32, u64, u64, u64) -> i32
+type XlibUngrabFn = extern "C" fun(*u8, u64) -> i32
+type XlibWarpFn = extern "C" fun(*u8, u64, u64, i32, i32, u32, u32, i32, i32) -> i32
+type XlibBitmapFn = extern "C" fun(*u8, u64, *u8, u32, u32) -> u64
+type XlibCursorFn = extern "C" fun(*u8, u64, u64, *XColor, *XColor, u32, u32) -> u64
+type XlibRepeatFn = extern "C" fun(*u8, i32, *i32) -> i32
+#[repr(C)]
+pub struct LinuxWindowState {
+    pub library: *u8, pub display: *u8, pub window: u64,
+    pub width: u32, pub height: u32, pub mapped: bool, pub closed: bool,
+    pub captured: bool, pub cursor: u64, pub delete_atom: u64, pub modifiers: u32,
+    pub dx: i32, pub dy: i32, pub mouse_x: i32, pub mouse_y: i32,
+    pub now0: u64,
+    pub now1: u64,
+    pub now2: u64,
+    pub now3: u64,
+    pub hit0: u64,
+    pub hit1: u64,
+    pub hit2: u64,
+    pub hit3: u64,
+    pub lift0: u64,
+    pub lift1: u64,
+    pub lift2: u64,
+    pub lift3: u64,
+}
+pub fun x11_event_u32(event: *Event, offset: u64) -> u32 { p := (event as u64 + offset) as *u32 return *p }
+pub fun x11_event_u64(event: *Event, offset: u64) -> u64 { p := (event as u64 + offset) as *u64 return *p }
+fun key_code(symbol: u64) -> u32 {
+    when symbol >= 97 && symbol <= 122 { return (symbol - 32) as u32 }
+    when symbol >= 65470 && symbol <= 65481 { return (symbol - 65470 + 112) as u32 }
+    when symbol == 65307 { return 27 }
+    when symbol == 65293 { return 13 }
+    when symbol == 65289 { return 9 }
+    when symbol == 65288 { return 8 }
+    when symbol == 65361 { return 37 }
+    when symbol == 65362 { return 38 }
+    when symbol == 65363 { return 39 }
+    when symbol == 65364 { return 40 }
+    when symbol == 65505 || symbol == 65506 { return 16 }
+    when symbol == 65507 || symbol == 65508 { return 17 }
+    when symbol == 65513 || symbol == 65514 { return 18 }
+    when symbol < 256 { return symbol as u32 }
+    return 0
+}
+fun change(state: *LinuxWindowState, code: u32, down: bool) {
+    when code == 0 || code >= 256 { return }
+    word := code / 64
+    bit := (1 as u64) << (code % 64)
+    when word == 0 {
+        when down {
+            when (state.now0 & bit) == 0 { state.hit0 = state.hit0 | bit }
+            state.now0 = state.now0 | bit
+        } else {
+            state.lift0 = state.lift0 | bit
+            state.now0 = state.now0 & ((18446744073709551615 as u64) ^ bit)
+        }
+    }
+    when word == 1 {
+        when down {
+            when (state.now1 & bit) == 0 { state.hit1 = state.hit1 | bit }
+            state.now1 = state.now1 | bit
+        } else {
+            state.lift1 = state.lift1 | bit
+            state.now1 = state.now1 & ((18446744073709551615 as u64) ^ bit)
+        }
+    }
+    when word == 2 {
+        when down {
+            when (state.now2 & bit) == 0 { state.hit2 = state.hit2 | bit }
+            state.now2 = state.now2 | bit
+        } else {
+            state.lift2 = state.lift2 | bit
+            state.now2 = state.now2 & ((18446744073709551615 as u64) ^ bit)
+        }
+    }
+    when word == 3 {
+        when down {
+            when (state.now3 & bit) == 0 { state.hit3 = state.hit3 | bit }
+            state.now3 = state.now3 | bit
+        } else {
+            state.lift3 = state.lift3 | bit
+            state.now3 = state.now3 & ((18446744073709551615 as u64) ^ bit)
+        }
+    }
+}
+fun atom(library: *u8, display: *u8, name: str) -> u64 {
+    text := file_data::cstring(name)
+    when pointer_is_null(text) { return 0 }
+    intern: XlibAtomFn = load_symbol(library, "XInternAtom") as XlibAtomFn
+    result := intern(display, text, 0)
+    memory::release(text)
+    return result
+}
+pub fun x11_open(width: u32, height: u32, title: str) -> *LinuxWindowState {
+    when width == 0 || height == 0 || width > 16384 || height > 16384 { return 0 as *LinuxWindowState }
+    library := load_library("libX11.so.6")
+    when pointer_is_null(library) { return 0 as *LinuxWindowState }
+    native_open: XlibOpenFn = load_symbol(library, "XOpenDisplay") as XlibOpenFn
+    display := native_open(0 as *u8)
+    when pointer_is_null(display) { unload_library(library) return 0 as *LinuxWindowState }
+    screen: XlibScreenFn = load_symbol(library, "XDefaultScreen") as XlibScreenFn
+    root: XlibRootFn = load_symbol(library, "XRootWindow") as XlibRootFn
+    create: XlibCreateFn = load_symbol(library, "XCreateSimpleWindow") as XlibCreateFn
+    window := create(display, root(display, screen(display)), 0, 0, width, height, 0, 0, 0)
+    state := memory::allocate(sizeof(LinuxWindowState)) as *LinuxWindowState
+    when pointer_is_null(state as *u8) || window == 0 {
+        when window != 0 { native_destroy: XlibWindowFn = load_symbol(library, "XDestroyWindow") as XlibWindowFn native_destroy(display, window) }
+        close_display: XlibDisplayFn = load_symbol(library, "XCloseDisplay") as XlibDisplayFn
+        close_display(display) unload_library(library) memory::release(state as *u8)
+        return 0 as *LinuxWindowState
+    }
+    state.library = library state.display = display state.window = window
+    state.width = width state.height = height state.mapped = true
+    select: XlibSelectFn = load_symbol(library, "XSelectInput") as XlibSelectFn
+    select(display, window, 2261071)
+    state.delete_atom = atom(library, display, "WM_DELETE_WINDOW")
+    mut protocol := state.delete_atom
+    protocols: XlibProtocolFn = load_symbol(library, "XSetWMProtocols") as XlibProtocolFn
+    protocols(display, window, &raw mut protocol, 1)
+    x11_set_title(state, title)
+    when memory::has_symbol(library, "XkbSetDetectableAutoRepeat") {
+        repeat: XlibRepeatFn = load_symbol(library, "XkbSetDetectableAutoRepeat") as XlibRepeatFn
+        mut supported: i32 = 0
+        repeat(display, 1, &raw mut supported)
+    }
+    map: XlibWindowFn = load_symbol(library, "XMapWindow") as XlibWindowFn
+    map(display, window)
+    sync: XlibSyncFn = load_symbol(library, "XSync") as XlibSyncFn
+    sync(display, 0)
+    return state
+}
+pub fun x11_destroy(state: *LinuxWindowState) {
+    when pointer_is_null(state as *u8) { return }
+    x11_release_mouse(state)
+    when state.window != 0 { destroy_window: XlibWindowFn = load_symbol(state.library, "XDestroyWindow") as XlibWindowFn destroy_window(state.display, state.window) }
+    when state.cursor != 0 { free_cursor: XlibWindowFn = load_symbol(state.library, "XFreeCursor") as XlibWindowFn free_cursor(state.display, state.cursor) }
+    close_display: XlibDisplayFn = load_symbol(state.library, "XCloseDisplay") as XlibDisplayFn
+    close_display(state.display)
+    unload_library(state.library)
+    memory::release(state as *u8)
+}
+pub fun x11_close(state: *LinuxWindowState) {
+    when state.closed { return }
+    x11_release_mouse(state)
+    state.closed = true state.mapped = false
+    when state.window != 0 { hide: XlibWindowFn = load_symbol(state.library, "XUnmapWindow") as XlibWindowFn hide(state.display, state.window) }
+    flush: XlibDisplayFn = load_symbol(state.library, "XFlush") as XlibDisplayFn
+    flush(state.display)
+}
+pub fun x11_focused(state: *LinuxWindowState) -> bool {
+    when state.closed { return false }
+    focus: XlibFocusFn = load_symbol(state.library, "XGetInputFocus") as XlibFocusFn
+    mut window: u64 = 0 mut revert: i32 = 0
+    focus(state.display, &raw mut window, &raw mut revert)
+    return window == state.window
+}
+pub fun x11_poll(state: *LinuxWindowState, timeout: u32) -> bool {
+    when state.closed { return false }
+    state.dx = 0 state.dy = 0
+    state.hit0 = 0 state.lift0 = 0
+    state.hit1 = 0 state.lift1 = 0
+    state.hit2 = 0 state.lift2 = 0
+    state.hit3 = 0 state.lift3 = 0
+    pending: XlibDisplayFn = load_symbol(state.library, "XPending") as XlibDisplayFn
+    next: XlibEventFn = load_symbol(state.library, "XNextEvent") as XlibEventFn
+    peek: XlibEventFn = load_symbol(state.library, "XPeekEvent") as XlibEventFn
+    lookup: XlibLookupFn = load_symbol(state.library, "XLookupKeysym") as XlibLookupFn
+    when timeout > 0 && pending(state.display) == 0 { time::sleep(timeout as u64) }
+    mut event := Event { words: [0; 24] }
+    mut following := Event { words: [0; 24] }
+    while pending(state.display) > 0 {
+        next(state.display, &raw mut event)
+        kind := x11_event_u32(&raw mut event, 0)
+        when kind == 2 || kind == 3 {
+            // Servers without detectable repeat synthesize release/press pairs.
+            when kind == 3 && pending(state.display) > 0 {
+                peek(state.display, &raw mut following)
+                when x11_event_u32(&raw mut following, 0) == 2 && x11_event_u64(&raw mut following, 56) == x11_event_u64(&raw mut event, 56) && x11_event_u32(&raw mut following, 84) == x11_event_u32(&raw mut event, 84) { continue }
+            }
+            symbol := lookup(&raw mut event, 0)
+            mut modifier: u32 = 0
+            when symbol == 65505 { modifier = 1 }
+            when symbol == 65506 { modifier = 2 }
+            when symbol == 65507 { modifier = 4 }
+            when symbol == 65508 { modifier = 8 }
+            when symbol == 65513 { modifier = 16 }
+            when symbol == 65514 { modifier = 32 }
+            when modifier != 0 {
+                when kind == 2 { state.modifiers = state.modifiers | modifier }
+                else { state.modifiers = state.modifiers & ((4294967295 as u32) ^ modifier) }
+                mut mask: u32 = 3
+                when modifier == 4 || modifier == 8 { mask = 12 }
+                when modifier == 16 || modifier == 32 { mask = 48 }
+                change(state, key_code(symbol), (state.modifiers & mask) != 0)
+            } else { change(state, key_code(symbol), kind == 2) }
+        }
+        when kind == 4 || kind == 5 {
+            button := x11_event_u32(&raw mut event, 84)
+            mut code: u32 = 0
+            when button == 1 { code = 1 }
+            when button == 3 { code = 2 }
+            when button == 2 { code = 4 }
+            change(state, code, kind == 4)
+        }
+        when kind == 6 {
+            x := x11_event_u32(&raw mut event, 64) as i32
+            y := x11_event_u32(&raw mut event, 68) as i32
+            when state.captured {
+                // Ignore the recenter notification; other motion contributes once.
+                center_x := (state.width / 2) as i32 center_y := (state.height / 2) as i32
+                when x != center_x || y != center_y { state.dx += x - state.mouse_x state.dy += y - state.mouse_y }
+            }
+            state.mouse_x = x state.mouse_y = y
+        }
+        when kind == 10 {
+            x11_release_mouse(state)
+            state.now0 = 0 state.now1 = 0 state.now2 = 0 state.now3 = 0 state.modifiers = 0
+        }
+        when kind == 17 { state.window = 0 state.closed = true state.mapped = false }
+        when kind == 18 { state.mapped = false }
+        when kind == 19 { state.mapped = true }
+        when kind == 22 { state.width = x11_event_u32(&raw mut event, 56) state.height = x11_event_u32(&raw mut event, 60) }
+        when kind == 33 && x11_event_u64(&raw mut event, 56) == state.delete_atom { x11_close(state) }
+    }
+    when state.captured { recenter(state) }
+    return !state.closed
+}
+fun recenter(state: *LinuxWindowState) {
+    warp: XlibWarpFn = load_symbol(state.library, "XWarpPointer") as XlibWarpFn
+    center_x := (state.width / 2) as i32 center_y := (state.height / 2) as i32
+    when state.mouse_x == center_x && state.mouse_y == center_y { return }
+    warp(state.display, 0, state.window, 0, 0, 0, 0, center_x, center_y)
+    state.mouse_x = center_x state.mouse_y = center_y
+    flush: XlibDisplayFn = load_symbol(state.library, "XFlush") as XlibDisplayFn
+    flush(state.display)
+}
+pub fun x11_capture_mouse(state: *LinuxWindowState) -> bool {
+    when !x11_focused(state) { return false }
+    when state.captured { return true }
+    when state.cursor == 0 {
+        mut empty: u8 = 0
+        bitmap: XlibBitmapFn = load_symbol(state.library, "XCreateBitmapFromData") as XlibBitmapFn
+        pixmap := bitmap(state.display, state.window, &raw mut empty, 1, 1)
+        mut color := XColor { pixel: 0, red: 0, green: 0, blue: 0, flags: 0, pad: 0 }
+        cursor: XlibCursorFn = load_symbol(state.library, "XCreatePixmapCursor") as XlibCursorFn
+        state.cursor = cursor(state.display, pixmap, pixmap, &raw mut color, &raw mut color, 0, 0)
+        free: XlibWindowFn = load_symbol(state.library, "XFreePixmap") as XlibWindowFn
+        free(state.display, pixmap)
+    }
+    grab: XlibGrabFn = load_symbol(state.library, "XGrabPointer") as XlibGrabFn
+    when grab(state.display, state.window, 0, 76, 1, 1, state.window, state.cursor, 0) != 0 { return false }
+    state.captured = true state.dx = 0 state.dy = 0
+    recenter(state)
+    return true
+}
+pub fun x11_release_mouse(state: *LinuxWindowState) {
+    when state.captured {
+        ungrab: XlibUngrabFn = load_symbol(state.library, "XUngrabPointer") as XlibUngrabFn
+        ungrab(state.display, 0)
+    }
+    state.captured = false state.dx = 0 state.dy = 0
+}
+pub fun x11_key(state: *LinuxWindowState, code: u32, edge: u32) -> bool {
+    when code >= 256 || state.closed { return false }
+    when edge == 0 && !x11_focused(state) { return false }
+    word := code / 64
+    bit := (1 as u64) << (code % 64)
+    mut value: u64 = 0
+    when word == 0 { when edge == 0 { value = state.now0 } when edge == 1 { value = state.hit0 } when edge == 2 { value = state.lift0 } }
+    when word == 1 { when edge == 0 { value = state.now1 } when edge == 1 { value = state.hit1 } when edge == 2 { value = state.lift1 } }
+    when word == 2 { when edge == 0 { value = state.now2 } when edge == 1 { value = state.hit2 } when edge == 2 { value = state.lift2 } }
+    when word == 3 { when edge == 0 { value = state.now3 } when edge == 1 { value = state.hit3 } when edge == 2 { value = state.lift3 } }
+    return (value & bit) != 0
+}
+fun refresh_geometry(state: *LinuxWindowState) {
+    when state.closed || state.window == 0 { return }
+    get: XlibGeometryFn = load_symbol(state.library, "XGetGeometry") as XlibGeometryFn
+    mut root: u64 = 0 mut x: i32 = 0 mut y: i32 = 0
+    mut w: u32 = 0 mut h: u32 = 0 mut border: u32 = 0 mut depth: u32 = 0
+    when get(state.display, state.window, &raw mut root, &raw mut x, &raw mut y, &raw mut w, &raw mut h, &raw mut border, &raw mut depth) != 0 { state.width = w state.height = h }
+}
+pub fun x11_width(state: *LinuxWindowState) -> u32 { when state.closed { return 0 } refresh_geometry(state) return state.width }
+pub fun x11_height(state: *LinuxWindowState) -> u32 { when state.closed { return 0 } refresh_geometry(state) return state.height }
+pub fun x11_set_size(state: *LinuxWindowState, width: u32, height: u32) -> bool {
+    when state.closed || width == 0 || height == 0 || width > 16384 || height > 16384 { return false }
+    resize: XlibResizeFn = load_symbol(state.library, "XResizeWindow") as XlibResizeFn
+    resize(state.display, state.window, width, height)
+    sync: XlibSyncFn = load_symbol(state.library, "XSync") as XlibSyncFn
+    sync(state.display, 0)
+    refresh_geometry(state)
+    return true
+}
+pub fun x11_set_title(state: *LinuxWindowState, title: str) -> bool {
+    when state.closed { return false }
+    label := file_data::cstring(title)
+    when pointer_is_null(label) { return false }
+    set: XlibTitleFn = load_symbol(state.library, "XStoreName") as XlibTitleFn
+    set(state.display, state.window, label)
+    utf8 := atom(state.library, state.display, "UTF8_STRING")
+    name := atom(state.library, state.display, "_NET_WM_NAME")
+    property: XlibPropertyFn = load_symbol(state.library, "XChangeProperty") as XlibPropertyFn
+    length := String(title).len()
+    property(state.display, state.window, name, utf8, 8, 0, label, length as i32)
+    memory::release(label)
+    return true
+}

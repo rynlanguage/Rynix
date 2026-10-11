@@ -1,7 +1,10 @@
-// Audio output through the Windows multimedia API (winmm waveOut), 16-bit mono PCM.
+// Native waveOut/ALSA output, 16-bit mono PCM. Linux playback is fed by a Ryn POSIX worker.
 // Sounds are generated in Ryn code; an Output plays one Sound at a time.
 use std::math
 use rynix::memory
+use rynix::linux_audio
+use std::system
+use std::time
 
 pub fun default_rate() -> u32 => 44100
 
@@ -83,6 +86,7 @@ extend Sound {
 #[drop(drop_output)]
 pub struct Output {
     library: *u8,
+    linux: *linux_audio::LinuxAudioState,
     device: *u8,
     open_fn: *u8,
     close_fn: *u8,
@@ -100,6 +104,7 @@ pub struct Output {
 // The library is the first field, which Ryn Guard reads as the owned resource; it is set here and never reassigned.
 fun blank_output(library: *u8) -> Output {
     return Output {
+        linux: 0 as *linux_audio::LinuxAudioState,
         library: library,
         device: 0 as *u8,
         open_fn: 0 as *u8,
@@ -117,6 +122,7 @@ fun blank_output(library: *u8) -> Output {
 }
 
 fun drop_output(output: Output) {
+    when !pointer_is_null(output.linux as *u8) { linux_audio::alsa_destroy(output.linux) return }
     // The device must stop before its buffers are freed, so reset and unprepare first.
     when !pointer_is_null(output.device) {
         when !pointer_is_null(output.reset_fn) {
@@ -140,6 +146,14 @@ fun drop_output(output: Output) {
 extend Output {
     // Opens the default output device at the default rate, mono 16-bit. Check is_ready() afterwards.
     pub fun open() -> Output {
+        when system::os() == "linux" {
+            backend := linux_audio::alsa_open()
+            mut library := 0 as *u8
+            when !pointer_is_null(backend as *u8) { library = backend.library }
+            mut output := blank_output(library)
+            output.linux = backend
+            return output
+        }
         library := load_library("winmm.dll")
         mut output := blank_output(library)
         when pointer_is_null(library) { return output }
@@ -165,17 +179,30 @@ extend Output {
             size: 0,
             pad: 0,
         }
-        mut device := WaveDeviceOut { handle: 0 as *u8 }
+        device_storage := memory::AbiStorage::new(sizeof(WaveDeviceOut))
+        device := device_storage.pointer as *WaveDeviceOut
+        *device = WaveDeviceOut { handle: 0 as *u8 }
         open: WaveOutOpenFn = output.open_fn as WaveOutOpenFn
-        result := open(&raw mut device, wave_mapper(), &raw mut format, 0, 0, 0)
+        result := open(device, wave_mapper(), &raw mut format, 0, 0, 0)
         when result == 0 { output.device = device.handle }
         return output
     }
 
-    pub fun is_ready(self) -> bool => !pointer_is_null(self.device)
+    pub fun is_ready(self) -> bool => !pointer_is_null(self.linux as *u8) || !pointer_is_null(self.device)
 
     // Starts playing a sound. Any sound already playing is stopped. Returns false when nothing was started.
     pub fun play(mut self, sound: &Sound) -> bool {
+        when !pointer_is_null(self.linux as *u8) {
+            count := sound.sample_count()
+            when !linux_audio::alsa_reserve(self.linux, count) { return false }
+            mut i: u64 = 0
+            while i < count {
+                target := (self.linux.data as u64 + i * 2) as *i16
+                *target = sound.sample(i)
+                i += 1
+            }
+            return linux_audio::alsa_start(self.linux)
+        }
         when !self.is_ready() || sound.sample_count() == 0 { return false }
         self.stop()
         bytes := sound.sample_count() * 2
@@ -205,6 +232,7 @@ extend Output {
 
     // Stops the current sound and releases its header. Safe to call when nothing is playing.
     pub fun stop(mut self) {
+        when !pointer_is_null(self.linux as *u8) { linux_audio::alsa_stop(self.linux) return }
         when !self.is_ready() || !self.prepared { return }
         reset: WaveOutHandleFn = self.reset_fn as WaveOutHandleFn
         reset(self.device)
@@ -214,6 +242,7 @@ extend Output {
     }
 
     pub fun is_playing(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_audio::alsa_pump(self.linux) }
         when !self.is_ready() || !self.prepared { return false }
         header := self.header as *WaveHeader
         return (header.flags & header_done()) == 0
@@ -221,6 +250,7 @@ extend Output {
 
     // Blocks until the current sound finishes. Polls every millisecond.
     pub fun wait(self) {
+        when !pointer_is_null(self.linux as *u8) { while linux_audio::alsa_pump(self.linux) { time::sleep(1) } return }
         when pointer_is_null(self.sleep_fn) { return }
         sleep: SleepFn = self.sleep_fn as SleepFn
         while self.is_playing() { sleep(1) }

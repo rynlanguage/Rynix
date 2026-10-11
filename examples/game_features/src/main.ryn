@@ -45,6 +45,7 @@ fun main() -> i32 {
     mut camera := three_d::FpsCamera::new(spawn)
     camera.set_angles(0.0, -15.0)
     mut clock := time::Clock::start()
+    mut simulation := time::FixedStep::new(1.0 / 120.0, 16)
 
     while window.poll_events_for(1) {
         dt := clock.tick()
@@ -68,14 +69,21 @@ fun main() -> i32 {
         when window.key_down(window::KeyCode::A) { move_x -= right.x move_z -= right.z }
         mut speed: f32 = 4.5
         when window.key_down(window::KeyCode::SHIFT) { speed = 9.0 }
+        requested := math::Vec3::new(move_x, 0.0, move_z)
+        movement := requested.normalized_or_zero()
         mut velocity := body.velocity
-        velocity.x = move_x * speed
-        velocity.z = move_z * speed
+        velocity.x = movement.x * speed
+        velocity.z = movement.z * speed
         body.velocity = velocity
         when window.key_pressed(window::KeyCode::SPACE) {
             when body.jump() { sound.play(&jump_tone) }
         }
-        body.step(solids.as_slice(), dt)
+        steps := simulation.advance(dt)
+        mut step: u32 = 0
+        while step < steps {
+            body.step(solids.as_slice(), simulation.delta())
+            step += 1
+        }
         // Falling off the edge returns the character to the spawn point.
         when body.position.y < -20.0 { body = physics::CharacterController::new(spawn, math::Vec3::new(0.6, 1.8, 0.6)) }
         camera.set_position(math::Vec3::new(body.position.x, body.position.y + 1.6, body.position.z))

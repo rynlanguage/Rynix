@@ -1,4 +1,4 @@
-param([string]$Compiler = "$PSScriptRoot/../../Ryn/target/release/ryn.exe", [switch]$Native)
+param([string]$Compiler = "ryn", [switch]$Native)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
@@ -8,7 +8,7 @@ try {
         & $Compiler build $example.FullName --release
         if ($LASTEXITCODE -ne 0) { throw "build failed: $($example.Name)" }
     }
-    foreach ($example in @('quick_start','math_check','camera_check','cpu_3d','physics_check','features_check')) {
+    foreach ($example in @('quick_start','math_check','camera_check','cpu_3d','physics_check','features_check','geometry_check','time_check','projection_check','transform_check')) {
         & $Compiler run "examples/$example" --release
         if ($LASTEXITCODE -ne 0) { throw "CPU regression failed: $example" }
     }

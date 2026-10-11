@@ -1,0 +1,120 @@
+// Native Linux lifecycle, event edges, resources and rendered pixel regression.
+use rynix::graphics
+use rynix::window
+use rynix::linux_window
+use rynix::math
+use rynix::three_d
+use std::system
+
+type LinuxTestImageFn = extern "C" fun(*u8, u64, i32, i32, u32, u32, u64, i32) -> *u8
+type LinuxTestPixelFn = extern "C" fun(*u8, i32, i32) -> u64
+type LinuxTestDestroyImageFn = extern "C" fun(*u8) -> i32
+type LinuxTestSendFn = extern "C" fun(*u8, u64, i32, i64, *linux_window::Event) -> i32
+type LinuxTestSyncFn = extern "C" fun(*u8, i32) -> i32
+type LinuxTestKeyFn = extern "C" fun(*u8, u64) -> u8
+type LinuxTestFocusFn = extern "C" fun(*u8, u64, i32, u64) -> i32
+fun write_u32(event: *linux_window::Event, offset: u64, value: u32) { pointer := (event as u64 + offset) as *u32 *pointer = value }
+fun write_u64(event: *linux_window::Event, offset: u64, value: u64) { pointer := (event as u64 + offset) as *u64 *pointer = value }
+fun inject(state: *linux_window::LinuxWindowState, symbol: u64, down: bool) -> bool {
+    mut event := linux_window::Event { words: [0; 24] }
+    code: LinuxTestKeyFn = load_symbol(state.library, "XKeysymToKeycode") as LinuxTestKeyFn
+    key := code(state.display, symbol)
+    when key == 0 { return false }
+    mut kind: u32 = 3 mut mask: i64 = 2
+    when down { kind = 2 mask = 1 }
+    write_u32(&raw mut event, 0, kind)
+    write_u64(&raw mut event, 24, state.display as u64)
+    write_u64(&raw mut event, 32, state.window)
+    write_u32(&raw mut event, 84, key as u32)
+    write_u32(&raw mut event, 88, 1)
+    send: LinuxTestSendFn = load_symbol(state.library, "XSendEvent") as LinuxTestSendFn
+    sync: LinuxTestSyncFn = load_symbol(state.library, "XSync") as LinuxTestSyncFn
+    accepted := send(state.display, state.window, 0, mask, &raw mut event)
+    sync(state.display, 0)
+    return accepted != 0
+}
+fun rendered(state: *linux_window::LinuxWindowState) -> bool {
+    image: LinuxTestImageFn = load_symbol(state.library, "XGetImage") as LinuxTestImageFn
+    pixel: LinuxTestPixelFn = load_symbol(state.library, "XGetPixel") as LinuxTestPixelFn
+    destroy: LinuxTestDestroyImageFn = load_symbol(state.library, "XDestroyImage") as LinuxTestDestroyImageFn
+    data := image(state.display, state.window, 0, 0, 100, 60, 18446744073709551615, 2)
+    when pointer_is_null(data) { return false }
+    background := pixel(data, 5, 5) & 16777215
+    rectangle := pixel(data, 30, 20) & 16777215
+    destroy(data)
+    // RGB(25,38,54) and Color::ORANGE RGB(255,161,0).
+    return background == 1648182 && rectangle == 16752896
+}
+fun resized_frame(gpu: &mut graphics::Gpu, view: three_d::Camera, width: u32, height: u32) -> bool {
+    frame := gpu.begin()
+    when frame.width() != width || frame.height() != height || width == 0 || height == 0 { return false }
+    frame.clear(math::Color::rgb(25, 38, 54))
+    return frame.draw_sphere(view, math::Vec3::ZERO, 1.0, math::Color::ORANGE)
+}
+fun main() -> i32 {
+    when system::os() != "linux" { return 0 }
+    mut host := window::Window::open(640, 480, "Rynix native Linux regression")
+    when !host.is_open() { return 1 }
+    state := host.native_handle() as *linux_window::LinuxWindowState
+    mut gpu := graphics::Gpu::open(host.native_handle())
+    when !gpu.is_ready() { return 2 }
+    view := three_d::Camera::new(math::Vec3::new(3.0, 3.0, 7.0), math::Vec3::ZERO, math::Vec3::UP, 60.0)
+    mesh := graphics::Mesh::cube()
+    model := graphics::Model::load("examples/fps_3d/assets/crate.glb")
+    texture := graphics::Texture::load("examples/fps_3d/assets/checker.png")
+    when !mesh.is_ready() || !model.is_ready() || !texture.is_ready() { return 3 }
+    material := graphics::Material::new(math::Color::WHITE)
+    mut frames: u32 = 0
+    while frames < 5 && host.poll_events_for(1) {
+        frame := gpu.begin()
+        when frame.width() == 0 { return 4 }
+        frame.clear(math::Color::rgb(25, 38, 54))
+        when !frame.draw_plane(view, math::Vec3::new(0.0, -1.0, 0.0), math::Vec2::new(12.0, 12.0), math::Color::GRAY) { return 5 }
+        when !frame.draw_sphere(view, math::Vec3::new(-2.0, 0.0, 0.0), 1.0, math::Color::PURPLE) { return 6 }
+        when !frame.draw_model(&model, view, math::Vec3::ZERO, math::Vec3::ONE, 0.4) { return 7 }
+        when !frame.draw_mesh_textured(&mesh, &texture, view, math::Vec3::new(2.0, 0.0, 0.0), math::Vec3::ONE, 0.0, material) { return 8 }
+        frame.fill_rect(10, 10, 80, 30, math::Color::ORANGE)
+        frames += 1
+    }
+    host.poll_events_for(50)
+    when !rendered(state) { return 9 }
+    focus: LinuxTestFocusFn = load_symbol(state.library, "XSetInputFocus") as LinuxTestFocusFn
+    focus(state.display, state.window, 2, 0)
+    host.poll_events_for(1)
+    when !inject(state, 119, true) { return 10 }
+    host.poll_events()
+    when !host.key_pressed(window::KeyCode::W) { return 11 }
+    host.poll_events()
+    when host.key_pressed(window::KeyCode::W) { return 12 }
+    inject(state, 119, true) host.poll_events()
+    when host.key_pressed(window::KeyCode::W) { return 13 }
+    inject(state, 119, false) host.poll_events()
+    when !host.key_released(window::KeyCode::W) { return 14 }
+    inject(state, 119, true) inject(state, 119, false) host.poll_events()
+    when !host.key_pressed(window::KeyCode::W) || !host.key_released(window::KeyCode::W) { return 15 }
+    // Releasing one physical modifier must retain the other held side.
+    inject(state, 65505, true) inject(state, 65506, true) host.poll_events()
+    when !host.key_down(window::KeyCode::SHIFT) { return 18 }
+    inject(state, 65505, false) host.poll_events()
+    when !host.key_down(window::KeyCode::SHIFT) || host.key_released(window::KeyCode::SHIFT) { return 19 }
+    inject(state, 65506, false) host.poll_events()
+    when host.key_down(window::KeyCode::SHIFT) || !host.key_released(window::KeyCode::SHIFT) { return 20 }
+    // Each window has its own event queue/display lifetime.
+    mut second := window::Window::open(320, 240, "Rynix independent Linux window")
+    when !second.is_open() { return 16 }
+    // Opening a second tiled window can force a real extent change even when
+    // the window manager ignores a client's requested resize dimensions.
+    host.poll_events_for(50)
+    mut resize_frames: u32 = 0
+    while resize_frames < 3 {
+        host.poll_events_for(10)
+        width := host.width() height := host.height()
+        when !resized_frame(&mut gpu, view, width, height) { return 21 }
+        resize_frames += 1
+    }
+    host.close() host.close()
+    when host.is_open() || host.poll_events() || !second.poll_events() { return 17 }
+    second.close()
+    echo "Linux native input / resources / rendered pixels / close checks passed"
+    return 0
+}

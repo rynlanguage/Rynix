@@ -1,18 +1,14 @@
-// Gravity and axis-aligned collision for a character box. Pure CPU code; no Vulkan.
-// Solids are three_d::Aabb boxes. Touching a surface does not count as overlap.
+// Gravity and continuous axis-aligned collision. Pure CPU code; no platform dependency.
 use rynix::math
-use rynix::three_d
+use rynix::geometry
 
 pub struct CharacterController {
-    // Bottom-centre of the box. Y grows upward, like the rest of Rynix.
+    // Bottom-centre; size is the full positive extent. Y grows upward.
     pub position: math::Vec3,
-    // Full box extent: X and Z are the width/depth, Y is the height.
     pub size: math::Vec3,
     pub velocity: math::Vec3,
-    // Downward acceleration in units per second squared.
     pub gravity: f32,
     pub jump_speed: f32,
-    // True when the last step ended resting on a solid.
     pub grounded: bool,
 }
 
@@ -20,16 +16,7 @@ extend CharacterController {
     pub fun new(position: math::Vec3, size: math::Vec3) -> CharacterController {
         return CharacterController { position: position, size: size, velocity: math::Vec3::ZERO, gravity: 20.0, jump_speed: 7.0, grounded: false }
     }
-
-    pub fun bounds(self) -> three_d::Aabb {
-        half_x: f32 = self.size.x * 0.5
-        half_z: f32 = self.size.z * 0.5
-        low := math::Vec3::new(self.position.x - half_x, self.position.y, self.position.z - half_z)
-        high := math::Vec3::new(self.position.x + half_x, self.position.y + self.size.y, self.position.z + half_z)
-        return three_d::Aabb::new(low, high)
-    }
-
-    // Starts a jump only when standing on something. Returns whether it started.
+    pub fun bounds(self) -> geometry::Aabb => character_bounds(self.position, self.size)
     pub fun jump(mut self) -> bool {
         when !self.grounded { return false }
         mut velocity := self.velocity
@@ -39,79 +26,93 @@ extend CharacterController {
         return true
     }
 
-    // Applies gravity, then moves by velocity * dt. The move is split into pieces of at most
-    // 0.1 units so a fast body cannot skip a thin solid. Each axis is resolved on its own.
-    pub fun step(mut self, solids: &[three_d::Aabb], dt: f32) {
-        when dt <= 0.0 { return }
+    // Sweep X, Z, then Y against the nearest face. Cost does not grow with speed,
+    // and even solids thinner than 0.1 units stop the body. Initial penetration
+    // is not resolved: spawn outside solids. Use FixedStep for stable integration.
+    pub fun step(mut self, solids: &[geometry::Aabb], dt: f32) {
+        when !(dt > (0.0 as f32)) || !math::is_finite(dt) { return }
+        when !(self.size.x > (0.0 as f32) && self.size.y > (0.0 as f32) && self.size.z > (0.0 as f32)) { return }
         mut velocity := self.velocity
         velocity.y -= self.gravity * dt
-        self.velocity = velocity
         delta := velocity.mul(dt)
-        longest := largest_abs(delta)
-        mut pieces: i32 = 1
-        when longest > 0.1 { pieces = (longest / 0.1) as i32 + 1 }
-        part := delta.mul(1.0 / (pieces as f32))
-        mut i: i32 = 0
-        while i < pieces {
-            self.move_axis(solids, 0, part.x)
-            self.move_axis(solids, 2, part.z)
-            self.move_axis(solids, 1, part.y)
-            i += 1
-        }
-    }
-
-    // Moves the box on one axis (0 = X, 1 = Y, 2 = Z), then pushes it out of every solid it overlaps.
-    fun move_axis(mut self, solids: &[three_d::Aabb], axis: i32, amount: f32) {
-        when amount == 0.0 { return }
         mut position := self.position
-        when axis == 0 { position.x += amount }
-        when axis == 1 { position.y += amount }
-        when axis == 2 { position.z += amount }
+        size := self.size
+        box_x := character_bounds(position, size)
+        dx := sweep_axis(box_x, solids, 0, delta.x)
+        position.x += dx.travel
+        when dx.blocked { velocity.x = 0.0 }
+        box_z := character_bounds(position, size)
+        dz := sweep_axis(box_z, solids, 2, delta.z)
+        position.z += dz.travel
+        when dz.blocked { velocity.z = 0.0 }
+        box_y := character_bounds(position, size)
+        dy := sweep_axis(box_y, solids, 1, delta.y)
+        position.y += dy.travel
+        when dy.blocked { velocity.y = 0.0 }
+        final_box := character_bounds(position, size)
+        self.grounded = velocity.y <= (0.0 as f32) && supported(final_box, solids)
         self.position = position
-        when axis == 1 { self.grounded = false }
-        mut i: u64 = 0
-        while i < solids.len() {
-            solid := solids[i]
-            i += 1
-            when overlaps(self.bounds(), solid) { self.resolve(solid, axis, amount) }
+        self.velocity = velocity
+    }
+}
+
+fun character_bounds(position: math::Vec3, size: math::Vec3) -> geometry::Aabb {
+    half_x := size.x * (0.5 as f32)
+    half_z := size.z * (0.5 as f32)
+    low := math::Vec3::new(position.x - half_x, position.y, position.z - half_z)
+    high := math::Vec3::new(position.x + half_x, position.y + size.y, position.z + half_z)
+    return geometry::Aabb::new(low, high)
+}
+
+fun supported(box: geometry::Aabb, solids: &[geometry::Aabb]) -> bool {
+    mut i: u64 = 0
+    while i < solids.len() {
+        solid := solids[i]
+        i += 1
+        when !solid.is_valid() { continue }
+        when box.min.x < solid.max.x && box.max.x > solid.min.x && box.min.z < solid.max.z && box.max.z > solid.min.z {
+            gap := box.min.y - solid.max.y
+            when gap >= (0.0 as f32) && gap <= (0.00001 as f32) { return true }
         }
     }
+    return false
+}
 
-    fun resolve(mut self, solid: three_d::Aabb, axis: i32, amount: f32) {
-        mut position := self.position
-        mut velocity := self.velocity
+struct AxisMove { travel: f32, blocked: bool }
+fun sweep_axis(box: geometry::Aabb, solids: &[geometry::Aabb], axis: i32, amount: f32) -> AxisMove {
+    mut travel := amount
+    mut blocked := false
+    mut i: u64 = 0
+    while i < solids.len() {
+        solid := solids[i]
+        i += 1
+        when !solid.is_valid() { continue }
+        mut overlap := false
+        mut low: f32 = 0.0
+        mut high: f32 = 0.0
+        mut wall_low: f32 = 0.0
+        mut wall_high: f32 = 0.0
         when axis == 0 {
-            when amount > 0.0 { position.x = solid.min.x - self.size.x * 0.5 }
-            when amount < 0.0 { position.x = solid.max.x + self.size.x * 0.5 }
-            velocity.x = 0.0
-        }
-        when axis == 2 {
-            when amount > 0.0 { position.z = solid.min.z - self.size.z * 0.5 }
-            when amount < 0.0 { position.z = solid.max.z + self.size.z * 0.5 }
-            velocity.z = 0.0
+            overlap = box.min.y < solid.max.y && box.max.y > solid.min.y && box.min.z < solid.max.z && box.max.z > solid.min.z
+            low = box.min.x high = box.max.x wall_low = solid.min.x wall_high = solid.max.x
         }
         when axis == 1 {
-            // Falling onto a top surface lands the body; a rising body is stopped by a ceiling.
-            when amount < 0.0 {
-                position.y = solid.max.y
-                self.grounded = true
-            }
-            when amount > 0.0 { position.y = solid.min.y - self.size.y }
-            velocity.y = 0.0
+            overlap = box.min.x < solid.max.x && box.max.x > solid.min.x && box.min.z < solid.max.z && box.max.z > solid.min.z
+            low = box.min.y high = box.max.y wall_low = solid.min.y wall_high = solid.max.y
         }
-        self.position = position
-        self.velocity = velocity
+        when axis == 2 {
+            overlap = box.min.x < solid.max.x && box.max.x > solid.min.x && box.min.y < solid.max.y && box.max.y > solid.min.y
+            low = box.min.z high = box.max.z wall_low = solid.min.z wall_high = solid.max.z
+        }
+        when !overlap { continue }
+        when amount > (0.0 as f32) && high <= wall_low {
+            gap := wall_low - high
+            when gap <= travel { travel = gap blocked = true }
+        }
+        when amount < (0.0 as f32) && low >= wall_high {
+            gap := wall_high - low
+            when gap >= travel { travel = gap blocked = true }
+        }
     }
-}
-
-// Strict overlap: boxes that only share a face are not overlapping.
-fun overlaps(a: three_d::Aabb, b: three_d::Aabb) -> bool {
-    return a.min.x < b.max.x && a.max.x > b.min.x && a.min.y < b.max.y && a.max.y > b.min.y && a.min.z < b.max.z && a.max.z > b.min.z
-}
-
-fun largest_abs(value: math::Vec3) -> f32 {
-    x := math::scalar_max(value.x, 0.0 - value.x)
-    y := math::scalar_max(value.y, 0.0 - value.y)
-    z := math::scalar_max(value.z, 0.0 - value.z)
-    return math::scalar_max(x, math::scalar_max(y, z))
+    return AxisMove { travel: travel, blocked: blocked }
 }

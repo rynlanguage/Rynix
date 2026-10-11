@@ -1,5 +1,9 @@
 // Immediate drawing. Vulkan handles stay inside this module.
 // The first Gpu field is the loader DLL, so a failed open still releases whatever was created.
+use std::system
+use rynix::linux_window
+use rynix::file_data
+use rynix::memory
 use rynix::math
 use rynix::three_d
 use rynix::vk_data
@@ -13,7 +17,7 @@ use rynix::text
 #[repr(C)]
 // Push constants for the mesh shaders in shaders.ryn. Every field is 4 bytes; the block is 224 bytes.
 struct MeshPush {
-    mvp: math::Mat4, yaw: f32, sx: f32, sy: f32, sz: f32,
+    m0: f32, m1: f32, m2: f32, m3: f32, m4: f32, m5: f32, m6: f32, m7: f32, m8: f32, m9: f32, m10: f32, m11: f32, m12: f32, m13: f32, m14: f32, m15: f32, yaw: f32, sx: f32, sy: f32, sz: f32,
     sun_x: f32, sun_y: f32, sun_z: f32, sun_intensity: f32,
     ambient_r: f32, ambient_g: f32, ambient_b: f32, ambient_intensity: f32,
     base_color: u32, sun_color: u32, pad0: u32, pad1: u32,
@@ -69,6 +73,10 @@ struct VkOut { value: *u8 }
 struct VkOnePtr { value: *u8 }
 #[repr(C)]
 struct VkName2 { first: *u8, second: *u8 }
+#[repr(C)]
+struct VkXlibSurface { s_type: u32, next: *u8, flags: u32, display: *u8, window: u64 }
+type VkXlibGetProcFn = extern "C" fun(*u8, *u8) -> *u8
+type VkXlibSurfaceFn = extern "C" fun(*u8, *VkXlibSurface, *u8, *VkOut) -> i32
 #[repr(C)]
 struct VkHandles4 { a: *u8, b: *u8, c: *u8, d: *u8 }
 #[repr(C)]
@@ -515,7 +523,7 @@ type VkBindImageFn = extern "C" fun(*u8, *u8, *u8, u64) -> i32
 
 fun null_handle() -> *u8 { return 0 as *u8 }
 
-fun created(result: i32, out: VkOut) -> *u8 {
+fun created(result: i32, out: *VkOut) -> *u8 {
     when result == 0 && !pointer_is_null(out.value) { return out.value }
     return null_handle()
 }
@@ -552,6 +560,11 @@ fun empty_chosen() -> VkChosen {
 }
 
 fun client_size(hwnd: *u8) -> VkExtent {
+    when system::os() == "linux" {
+        state := hwnd as *linux_window::LinuxWindowState
+        when !state.mapped || state.closed { return VkExtent { w: 0, h: 0 } }
+        return VkExtent { w: state.width, h: state.height }
+    }
     mut size := VkExtent { w: 0, h: 0 }
     user32 := load_library("user32.dll")
     when pointer_is_null(user32) { return size }
@@ -569,38 +582,72 @@ fun client_size(hwnd: *u8) -> VkExtent {
     return size
 }
 
-fun make_instance(getter: *u8) -> *u8 {
+fun make_instance(getter: *u8, hwnd: *u8) -> *u8 {
     create := vk_data::resolve(getter, null_handle(), vk_data::create_instance_name())
     when pointer_is_null(create) { return null_handle() }
     mut surface_name := vk_data::extension_surface_name()
     mut win32_name := vk_data::extension_win32_name()
-    mut names := VkName2 { first: (&raw surface_name) as *u8, second: (&raw win32_name) as *u8 }
-    mut app := VkApplication {
-        s_type: 0,
-        next: null_handle(),
-        name: null_handle(),
-        app_version: 0,
-        engine: null_handle(),
-        engine_version: 0,
-        api_version: 4194304,
-    }
-    mut info := VkInstanceInfo {
-        s_type: 1,
-        next: null_handle(),
-        flags: 0,
-        app: (&raw app) as *u8,
-        layer_count: 0,
-        layers: null_handle(),
-        ext_count: 2,
-        exts: (&raw names) as *u8,
+    names_storage := memory::AbiStorage::new(sizeof(VkName2))
+    names := names_storage.pointer as *VkName2
+    names.first = (&raw surface_name) as *u8
+    names.second = (&raw win32_name) as *u8
+    app_storage := memory::AbiStorage::new(sizeof(VkApplication))
+    app := app_storage.pointer as *VkApplication
+    app.s_type = 0
+    app.next = null_handle()
+    app.name = null_handle()
+    app.app_version = 0
+    app.engine = null_handle()
+    app.engine_version = 0
+    app.api_version = 4194304
+    info_storage := memory::AbiStorage::new(sizeof(VkInstanceInfo))
+    info := info_storage.pointer as *VkInstanceInfo
+    info.s_type = 1
+    info.next = null_handle()
+    info.flags = 0
+    info.app = (app) as *u8
+    info.layer_count = 0
+    info.layers = null_handle()
+    info.ext_count = 2
+    info.exts = (names) as *u8
+    mut xlib_name := 0 as *u8
+    when system::os() == "linux" {
+        xlib_name = file_data::cstring("VK_KHR_xlib_surface")
+        when pointer_is_null(xlib_name) { return null_handle() }
+        names.second = xlib_name
     }
     call: VkCreateInstanceFn = create as VkCreateInstanceFn
-    mut out := VkOut { value: null_handle() }
-    result := call(&raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(info, null_handle(), out)
+    memory::release(xlib_name)
     return created(result, out)
 }
 
 fun make_surface(getter: *u8, instance: *u8, hwnd: *u8) -> *u8 {
+    when system::os() == "linux" {
+        state := hwnd as *linux_window::LinuxWindowState
+        name := file_data::cstring("vkCreateXlibSurfaceKHR")
+        when pointer_is_null(name) { return null_handle() }
+        get: VkXlibGetProcFn = getter as VkXlibGetProcFn
+        symbol := get(instance, name)
+        memory::release(name)
+        when pointer_is_null(symbol) { return null_handle() }
+        create: VkXlibSurfaceFn = symbol as VkXlibSurfaceFn
+        info_storage := memory::AbiStorage::new(sizeof(VkXlibSurface))
+        info := info_storage.pointer as *VkXlibSurface
+        info.s_type = 1000004000
+        info.next = null_handle()
+        info.flags = 0
+        info.display = state.display
+        info.window = state.window
+        out_storage := memory::AbiStorage::new(sizeof(VkOut))
+        out := out_storage.pointer as *VkOut
+        out.value = null_handle()
+        result := create(instance, info, null_handle(), out)
+        return created(result, out)
+    }
     create := vk_data::resolve(getter, instance, vk_data::create_win32_surface_name())
     when pointer_is_null(create) { return null_handle() }
     kernel := load_library("kernel32.dll")
@@ -614,16 +661,18 @@ fun make_surface(getter: *u8, instance: *u8, hwnd: *u8) -> *u8 {
     module := module_fn(null_handle())
     unload_library(kernel)
     when pointer_is_null(module) { return null_handle() }
-    mut info := VkWin32Surface {
-        s_type: 1000009000,
-        next: null_handle(),
-        flags: 0,
-        instance: module,
-        hwnd: hwnd,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkWin32Surface))
+    info := info_storage.pointer as *VkWin32Surface
+    info.s_type = 1000009000
+    info.next = null_handle()
+    info.flags = 0
+    info.instance = module
+    info.hwnd = hwnd
     call: VkCreateSurfaceFn = create as VkCreateSurfaceFn
-    mut out := VkOut { value: null_handle() }
-    result := call(instance, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(instance, info, null_handle(), out)
     return created(result, out)
 }
 
@@ -648,14 +697,17 @@ fun consider_device(
     }
     mut listed: u32 = available
     when listed > 8 { listed = 8 }
-    mut list := VkFamilyList { items: [empty_family(); 8] }
-    families(physical, &raw mut listed, &raw mut list)
+    list_storage := memory::AbiStorage::new(sizeof(VkFamilyList))
+    list := list_storage.pointer as *VkFamilyList
+
+    families(physical, &raw mut listed, list)
     support: VkSurfaceSupportFn = support_fn as VkSurfaceSupportFn
     mut family_index: u32 = 0
     mut found_family: u32 = 0
     mut family: u32 = 0
     while family_index < listed {
-        item := list.items[family_index]
+        item_pointer := (list as u64 + (family_index as u64) * sizeof(VkQueueFamily)) as *VkQueueFamily
+        item := *item_pointer
         when (item.flags & 1) != 0 && item.count != 0 {
             mut supported: u32 = 0
             support_result := support(physical, family_index, surface, &raw mut supported)
@@ -680,8 +732,10 @@ fun consider_device(
     }
     mut format_listed: u32 = format_count
     when format_listed > 16 { format_listed = 16 }
-    mut format_list := VkFormatList { items: [empty_format(); 16] }
-    list_result := formats(physical, surface, &raw mut format_listed, &raw mut format_list)
+    format_list_storage := memory::AbiStorage::new(sizeof(VkFormatList))
+    format_list := format_list_storage.pointer as *VkFormatList
+
+    list_result := formats(physical, surface, &raw mut format_listed, format_list)
     when list_result != 0 && list_result != 5 {
         chosen.reason = 3
         return chosen
@@ -689,7 +743,7 @@ fun consider_device(
     mut best: u32 = 0
     mut format_index: u32 = 0
     while format_index < format_listed {
-        pair := format_list.items[format_index]
+        pair := *( (format_list as u64 + (format_index as u64) * sizeof(VkFormatPair)) as *VkFormatPair )
         when pair.space == 0 && pair.format == 37 && best == 0 { best = 37 }
         when pair.space == 0 && pair.format == 44 { best = 44 }
         format_index += 1
@@ -794,8 +848,13 @@ fun choose_device(getter: *u8, instance: *u8, surface: *u8, hwnd: *u8) -> VkChos
     }
     mut listed: u32 = available
     when listed > 4 { listed = 4 }
-    mut devices := VkHandles4 { a: null_handle(), b: null_handle(), c: null_handle(), d: null_handle() }
-    list_result := list_devices(instance, &raw mut listed, &raw mut devices)
+    devices_storage := memory::AbiStorage::new(sizeof(VkHandles4))
+    devices := devices_storage.pointer as *VkHandles4
+    devices.a = null_handle()
+    devices.b = null_handle()
+    devices.c = null_handle()
+    devices.d = null_handle()
+    list_result := list_devices(instance, &raw mut listed, devices)
     when list_result != 0 && list_result != 5 {
         chosen.reason = 1
         return chosen
@@ -815,64 +874,72 @@ fun make_device(getter: *u8, instance: *u8, physical: *u8, family: u32) -> *u8 {
     create := vk_data::resolve(getter, instance, vk_data::create_device_name())
     when pointer_is_null(create) { return null_handle() }
     mut priority: f32 = 1.0
-    mut queue := VkDeviceQueue {
-        s_type: 2,
-        next: null_handle(),
-        flags: 0,
-        family: family,
-        count: 1,
-        priorities: (&raw priority) as *u8,
-    }
+    queue_storage := memory::AbiStorage::new(sizeof(VkDeviceQueue))
+    queue := queue_storage.pointer as *VkDeviceQueue
+    queue.s_type = 2
+    queue.next = null_handle()
+    queue.flags = 0
+    queue.family = family
+    queue.count = 1
+    queue.priorities = (&raw priority) as *u8
     mut extension := vk_data::extension_swapchain_name()
-    mut names := VkOnePtr { value: (&raw extension) as *u8 }
-    mut info := VkDeviceInfo {
-        s_type: 3,
-        next: null_handle(),
-        flags: 0,
-        queue_count: 1,
-        queues: (&raw queue) as *u8,
-        layer_count: 0,
-        layers: null_handle(),
-        ext_count: 1,
-        exts: (&raw names) as *u8,
-        features: null_handle(),
-    }
+    names_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+    names := names_storage.pointer as *VkOnePtr
+    names.value = (&raw extension) as *u8
+    info_storage := memory::AbiStorage::new(sizeof(VkDeviceInfo))
+    info := info_storage.pointer as *VkDeviceInfo
+    info.s_type = 3
+    info.next = null_handle()
+    info.flags = 0
+    info.queue_count = 1
+    info.queues = (queue) as *u8
+    info.layer_count = 0
+    info.layers = null_handle()
+    info.ext_count = 1
+    info.exts = (names) as *u8
+    info.features = null_handle()
     call: VkCreateDeviceFn = create as VkCreateDeviceFn
-    mut out := VkOut { value: null_handle() }
-    result := call(physical, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(physical, info, null_handle(), out)
     return created(result, out)
 }
 
 fun take_queue(get_queue: *u8, device: *u8, family: u32) -> *u8 {
     when pointer_is_null(get_queue) { return null_handle() }
     call: VkGetQueueFn = get_queue as VkGetQueueFn
-    mut out := VkOut { value: null_handle() }
-    call(device, family, 0, &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    call(device, family, 0, out)
     return out.value
 }
 
 fun make_view(device: *u8, create: *u8, image: *u8, format: u32, aspect: u32) -> *u8 {
     when pointer_is_null(create) || pointer_is_null(image) { return null_handle() }
-    mut info := VkImageViewInfo {
-        s_type: 15,
-        next: null_handle(),
-        flags: 0,
-        image: image,
-        view_type: 1,
-        format: format,
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 0,
-        aspect: aspect,
-        base_mip: 0,
-        mip_count: 1,
-        base_layer: 0,
-        layer_count: 1,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkImageViewInfo))
+    info := info_storage.pointer as *VkImageViewInfo
+    info.s_type = 15
+    info.next = null_handle()
+    info.flags = 0
+    info.image = image
+    info.view_type = 1
+    info.format = format
+    info.r = 0
+    info.g = 0
+    info.b = 0
+    info.a = 0
+    info.aspect = aspect
+    info.base_mip = 0
+    info.mip_count = 1
+    info.base_layer = 0
+    info.layer_count = 1
     call: VkCreateViewFn = create as VkCreateViewFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
@@ -886,30 +953,32 @@ fun make_swapchain(device: *u8, create: *u8, images_fn: *u8, view_fn: *u8, surfa
         count: 0,
     }
     when pointer_is_null(create) || pointer_is_null(images_fn) || pointer_is_null(view_fn) { return chain }
-    mut info := VkSwapchainInfo {
-        s_type: 1000001000,
-        next: null_handle(),
-        flags: 0,
-        surface: surface,
-        min_images: chosen.images,
-        format: chosen.format,
-        space: 0,
-        width: chosen.width,
-        height: chosen.height,
-        layers: 1,
-        usage: 16,
-        sharing: 0,
-        family_count: 0,
-        families: null_handle(),
-        transform: chosen.transform,
-        alpha: chosen.alpha,
-        present: 2,
-        clipped: 1,
-        old: null_handle(),
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkSwapchainInfo))
+    info := info_storage.pointer as *VkSwapchainInfo
+    info.s_type = 1000001000
+    info.next = null_handle()
+    info.flags = 0
+    info.surface = surface
+    info.min_images = chosen.images
+    info.format = chosen.format
+    info.space = 0
+    info.width = chosen.width
+    info.height = chosen.height
+    info.layers = 1
+    info.usage = 16
+    info.sharing = 0
+    info.family_count = 0
+    info.families = null_handle()
+    info.transform = chosen.transform
+    info.alpha = chosen.alpha
+    info.present = 2
+    info.clipped = 1
+    info.old = null_handle()
     call: VkCreateSwapchainFn = create as VkCreateSwapchainFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     chain.swapchain = created(result, out)
     when pointer_is_null(chain.swapchain) { return chain }
     list_images: VkSwapchainImagesFn = images_fn as VkSwapchainImagesFn
@@ -917,8 +986,13 @@ fun make_swapchain(device: *u8, create: *u8, images_fn: *u8, view_fn: *u8, surfa
     count_result := list_images(device, chain.swapchain, &raw mut available, 0 as *VkHandles4)
     when count_result != 0 || available == 0 || available > 4 { return chain }
     mut listed: u32 = available
-    mut images := VkHandles4 { a: null_handle(), b: null_handle(), c: null_handle(), d: null_handle() }
-    list_result := list_images(device, chain.swapchain, &raw mut listed, &raw mut images)
+    images_storage := memory::AbiStorage::new(sizeof(VkHandles4))
+    images := images_storage.pointer as *VkHandles4
+    images.a = null_handle()
+    images.b = null_handle()
+    images.c = null_handle()
+    images.d = null_handle()
+    list_result := list_images(device, chain.swapchain, &raw mut listed, images)
     when list_result != 0 && list_result != 5 { return chain }
     chain.count = listed
     chain.view0 = make_view(device, view_fn, images.a, chosen.format, 1)
@@ -942,28 +1016,30 @@ fun attempt_depth(get_instance: *u8, instance: *u8, get_device: *u8, device: *u8
     create_view := vk_data::resolve(get_device, device, vk_data::create_image_view_name())
     when pointer_is_null(create_image) || pointer_is_null(requirements) || pointer_is_null(allocate) { return empty_depth() }
     when pointer_is_null(bind_image) || pointer_is_null(create_view) { return empty_depth() }
-    mut info := VkImageInfo {
-        s_type: 14,
-        next: null_handle(),
-        flags: 0,
-        image_type: 1,
-        format: format,
-        width: width,
-        height: height,
-        depth: 1,
-        mips: 1,
-        layers: 1,
-        samples: 1,
-        tiling: 0,
-        usage: 32,
-        sharing: 0,
-        family_count: 0,
-        families: null_handle(),
-        initial: 0,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkImageInfo))
+    info := info_storage.pointer as *VkImageInfo
+    info.s_type = 14
+    info.next = null_handle()
+    info.flags = 0
+    info.image_type = 1
+    info.format = format
+    info.width = width
+    info.height = height
+    info.depth = 1
+    info.mips = 1
+    info.layers = 1
+    info.samples = 1
+    info.tiling = 0
+    info.usage = 32
+    info.sharing = 0
+    info.family_count = 0
+    info.families = null_handle()
+    info.initial = 0
     create_call: VkCreateImageFn = create_image as VkCreateImageFn
-    mut image_out := VkOut { value: null_handle() }
-    image_result := create_call(device, &raw mut info, null_handle(), &raw mut image_out)
+    image_out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    image_out := image_out_storage.pointer as *VkOut
+    image_out.value = null_handle()
+    image_result := create_call(device, info, null_handle(), image_out)
     image := created(image_result, image_out)
     when pointer_is_null(image) { return empty_depth() }
     mut reqs := VkMemoryRequirements { size: 0, alignment: 0, type_bits: 0 }
@@ -984,10 +1060,17 @@ fun attempt_depth(get_instance: *u8, instance: *u8, get_device: *u8, device: *u8
         destroy_child(destroy_image, device, image)
         return empty_depth()
     }
-    mut alloc_info := VkAllocInfo { s_type: 5, next: null_handle(), allocation_size: reqs.size, memory_type: chosen }
+    alloc_info_storage := memory::AbiStorage::new(sizeof(VkAllocInfo))
+    alloc_info := alloc_info_storage.pointer as *VkAllocInfo
+    alloc_info.s_type = 5
+    alloc_info.next = null_handle()
+    alloc_info.allocation_size = reqs.size
+    alloc_info.memory_type = chosen
     alloc_call: VkAllocMemFn = allocate as VkAllocMemFn
-    mut memory_out := VkOut { value: null_handle() }
-    memory_result := alloc_call(device, &raw mut alloc_info, null_handle(), &raw mut memory_out)
+    memory_out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    memory_out := memory_out_storage.pointer as *VkOut
+    memory_out.value = null_handle()
+    memory_result := alloc_call(device, alloc_info, null_handle(), memory_out)
     memory := created(memory_result, memory_out)
     when pointer_is_null(memory) {
         destroy_child(destroy_image, device, image)
@@ -1019,8 +1102,9 @@ fun make_depth(get_instance: *u8, instance: *u8, get_device: *u8, device: *u8, p
 
 fun make_pass(device: *u8, create: *u8, format: u32, depth_format: u32) -> *u8 {
     when pointer_is_null(create) { return null_handle() }
-    mut attachments := VkAttachmentPair {
-        color: VkAttachment {
+    attachments_storage := memory::AbiStorage::new(sizeof(VkAttachmentPair))
+    attachments := attachments_storage.pointer as *VkAttachmentPair
+    attachments.color = VkAttachment {
             flags: 0,
             format: format,
             samples: 1,
@@ -1030,8 +1114,8 @@ fun make_pass(device: *u8, create: *u8, format: u32, depth_format: u32) -> *u8 {
             stencil_store: 1,
             initial: 0,
             final_layout: 1000001002,
-        },
-        depth: VkAttachment {
+        }
+    attachments.depth = VkAttachment {
             flags: 0,
             format: depth_format,
             samples: 1,
@@ -1041,24 +1125,24 @@ fun make_pass(device: *u8, create: *u8, format: u32, depth_format: u32) -> *u8 {
             stencil_store: 1,
             initial: 0,
             final_layout: 3,
-        },
-    }
+        }
     mut color_ref := VkAttachmentRef { attachment: 0, layout: 2 }
     mut depth_ref := VkAttachmentRef { attachment: 1, layout: 3 }
-    mut subpass := VkSubpass {
-        flags: 0,
-        bind: 0,
-        input_count: 0,
-        inputs: null_handle(),
-        color_count: 1,
-        colors: (&raw color_ref) as *u8,
-        resolve: null_handle(),
-        depth: (&raw depth_ref) as *u8,
-        preserve_count: 0,
-        preserve: null_handle(),
-    }
-    mut dependencies := VkDependencyPair {
-        first: VkDependency {
+    subpass_storage := memory::AbiStorage::new(sizeof(VkSubpass))
+    subpass := subpass_storage.pointer as *VkSubpass
+    subpass.flags = 0
+    subpass.bind = 0
+    subpass.input_count = 0
+    subpass.inputs = null_handle()
+    subpass.color_count = 1
+    subpass.colors = (&raw color_ref) as *u8
+    subpass.resolve = null_handle()
+    subpass.depth = (&raw depth_ref) as *u8
+    subpass.preserve_count = 0
+    subpass.preserve = null_handle()
+    dependencies_storage := memory::AbiStorage::new(sizeof(VkDependencyPair))
+    dependencies := dependencies_storage.pointer as *VkDependencyPair
+    dependencies.first = VkDependency {
             src: 4294967295,
             dst: 0,
             src_stage: 1792,
@@ -1066,8 +1150,8 @@ fun make_pass(device: *u8, create: *u8, format: u32, depth_format: u32) -> *u8 {
             src_access: 0,
             dst_access: 1280,
             flags: 0,
-        },
-        second: VkDependency {
+        }
+    dependencies.second = VkDependency {
             src: 0,
             dst: 4294967295,
             src_stage: 1792,
@@ -1075,89 +1159,101 @@ fun make_pass(device: *u8, create: *u8, format: u32, depth_format: u32) -> *u8 {
             src_access: 1280,
             dst_access: 0,
             flags: 0,
-        },
-    }
-    mut info := VkPassInfo {
-        s_type: 38,
-        next: null_handle(),
-        flags: 0,
-        attachment_count: 2,
-        attachments: (&raw attachments) as *u8,
-        subpass_count: 1,
-        subpasses: (&raw subpass) as *u8,
-        dependency_count: 2,
-        dependencies: (&raw dependencies) as *u8,
-    }
+        }
+    info_storage := memory::AbiStorage::new(sizeof(VkPassInfo))
+    info := info_storage.pointer as *VkPassInfo
+    info.s_type = 38
+    info.next = null_handle()
+    info.flags = 0
+    info.attachment_count = 2
+    info.attachments = (attachments) as *u8
+    info.subpass_count = 1
+    info.subpasses = (subpass) as *u8
+    info.dependency_count = 2
+    info.dependencies = (dependencies) as *u8
     call: VkCreatePassFn = create as VkCreatePassFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
 fun make_framebuffer(device: *u8, create: *u8, pass: *u8, view: *u8, depth: *u8, width: u32, height: u32) -> *u8 {
     when pointer_is_null(create) || pointer_is_null(view) || pointer_is_null(depth) { return null_handle() }
-    mut attachment := VkView2 { color: view, depth: depth }
-    mut info := VkFramebufferInfo {
-        s_type: 37,
-        next: null_handle(),
-        flags: 0,
-        pass: pass,
-        attachment_count: 2,
-        attachments: (&raw attachment) as *u8,
-        width: width,
-        height: height,
-        layers: 1,
-    }
+    attachment_storage := memory::AbiStorage::new(sizeof(VkView2))
+    attachment := attachment_storage.pointer as *VkView2
+    attachment.color = view
+    attachment.depth = depth
+    info_storage := memory::AbiStorage::new(sizeof(VkFramebufferInfo))
+    info := info_storage.pointer as *VkFramebufferInfo
+    info.s_type = 37
+    info.next = null_handle()
+    info.flags = 0
+    info.pass = pass
+    info.attachment_count = 2
+    info.attachments = (attachment) as *u8
+    info.width = width
+    info.height = height
+    info.layers = 1
     call: VkCreateFbFn = create as VkCreateFbFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
 fun make_vertex_shader(device: *u8, create: *u8) -> *u8 {
     when pointer_is_null(create) { return null_handle() }
     mut words := vk_data::vertex_shader()
-    mut info := VkShaderInfo {
-        s_type: 16,
-        next: null_handle(),
-        flags: 0,
-        code_size: vk_data::vertex_code_bytes(),
-        code: (&raw words) as *u8,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkShaderInfo))
+    info := info_storage.pointer as *VkShaderInfo
+    info.s_type = 16
+    info.next = null_handle()
+    info.flags = 0
+    info.code_size = vk_data::vertex_code_bytes()
+    info.code = (&raw words) as *u8
     call: VkCreateShaderFn = create as VkCreateShaderFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
 fun make_fragment_shader(device: *u8, create: *u8) -> *u8 {
     when pointer_is_null(create) { return null_handle() }
     mut words := vk_data::fragment_shader()
-    mut info := VkShaderInfo {
-        s_type: 16,
-        next: null_handle(),
-        flags: 0,
-        code_size: vk_data::fragment_code_bytes(),
-        code: (&raw words) as *u8,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkShaderInfo))
+    info := info_storage.pointer as *VkShaderInfo
+    info.s_type = 16
+    info.next = null_handle()
+    info.flags = 0
+    info.code_size = vk_data::fragment_code_bytes()
+    info.code = (&raw words) as *u8
     call: VkCreateShaderFn = create as VkCreateShaderFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
 // Creates a shader module from SPIR-V words. Vulkan copies the code, so the buffer is freed afterwards.
 fun create_module(device: *u8, create: *u8, module: spirv::Module) -> *u8 {
-    mut info := VkShaderInfo {
-        s_type: 16,
-        next: null_handle(),
-        flags: 0,
-        code_size: module.bytes,
-        code: module.data,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkShaderInfo))
+    info := info_storage.pointer as *VkShaderInfo
+    info.s_type = 16
+    info.next = null_handle()
+    info.flags = 0
+    info.code_size = module.bytes
+    info.code = module.data
     call: VkCreateShaderFn = create as VkCreateShaderFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     spirv::release_module(module)
     return created(result, out)
 }
@@ -1177,8 +1273,9 @@ fun make_pipeline(device: *u8, layout_fn: *u8, pipeline_fn: *u8, pass: *u8, vert
     when pointer_is_null(layout_fn) || pointer_is_null(pipeline_fn) { return bundle }
     mut entry := vk_data::entry_main_name()
     entry_name := (&raw entry) as *u8
-    mut stages := VkStagePair {
-        vertex: VkStageInfo {
+    stages_storage := memory::AbiStorage::new(sizeof(VkStagePair))
+    stages := stages_storage.pointer as *VkStagePair
+    stages.vertex = VkStageInfo {
             s_type: 18,
             next: null_handle(),
             flags: 0,
@@ -1186,8 +1283,8 @@ fun make_pipeline(device: *u8, layout_fn: *u8, pipeline_fn: *u8, pass: *u8, vert
             module: vertex,
             name: entry_name,
             spec: null_handle(),
-        },
-        fragment: VkStageInfo {
+        }
+    stages.fragment = VkStageInfo {
             s_type: 18,
             next: null_handle(),
             flags: 0,
@@ -1195,64 +1292,69 @@ fun make_pipeline(device: *u8, layout_fn: *u8, pipeline_fn: *u8, pass: *u8, vert
             module: fragment,
             name: entry_name,
             spec: null_handle(),
-        },
-    }
-    mut vertex_info := VkVertexInfo {
-        s_type: 19,
-        next: null_handle(),
-        flags: 0,
-        binding_count: 0,
-        bindings: null_handle(),
-        attribute_count: 0,
-        attributes: null_handle(),
-    }
+        }
+    vertex_info_storage := memory::AbiStorage::new(sizeof(VkVertexInfo))
+    vertex_info := vertex_info_storage.pointer as *VkVertexInfo
+    vertex_info.s_type = 19
+    vertex_info.next = null_handle()
+    vertex_info.flags = 0
+    vertex_info.binding_count = 0
+    vertex_info.bindings = null_handle()
+    vertex_info.attribute_count = 0
+    vertex_info.attributes = null_handle()
     mut binding := VkVertexBinding { binding: 0, stride: 32, rate: 0 }
-    mut attributes := VkAttributes {
-        position: VkAttribute { location: 0, binding: 0, format: 106, offset: 0 },
-        normal: VkAttribute { location: 1, binding: 0, format: 106, offset: 12 },
-        uv: VkAttribute { location: 2, binding: 0, format: 103, offset: 24 },
-    }
+    attributes_storage := memory::AbiStorage::new(sizeof(VkAttributes))
+    attributes := attributes_storage.pointer as *VkAttributes
+    attributes.position = VkAttribute { location: 0, binding: 0, format: 106, offset: 0 }
+    attributes.normal = VkAttribute { location: 1, binding: 0, format: 106, offset: 12 }
+    attributes.uv = VkAttribute { location: 2, binding: 0, format: 103, offset: 24 }
     when push_size == 224 {
         vertex_info.binding_count = 1 vertex_info.bindings = (&raw binding) as *u8
-        vertex_info.attribute_count = 3 vertex_info.attributes = (&raw attributes) as *u8
+        vertex_info.attribute_count = 3 vertex_info.attributes = (attributes) as *u8
     }
-    mut assembly := VkAssemblyInfo { s_type: 20, next: null_handle(), flags: 0, topology: 3, restart: 0 }
-    mut viewport_state := VkViewportInfo {
-        s_type: 22,
-        next: null_handle(),
-        flags: 0,
-        viewport_count: 1,
-        viewports: null_handle(),
-        scissor_count: 1,
-        scissors: null_handle(),
-    }
-    mut raster := VkRasterInfo {
-        s_type: 23,
-        next: null_handle(),
-        flags: 0,
-        depth_clamp: 0,
-        discard: 0,
-        polygon: 0,
-        cull: 0,
-        front: 0,
-        bias_enable: 0,
-        bias_const: 0.0,
-        bias_clamp: 0.0,
-        bias_slope: 0.0,
-        line_width: 1.0,
-    }
+    assembly_storage := memory::AbiStorage::new(sizeof(VkAssemblyInfo))
+    assembly := assembly_storage.pointer as *VkAssemblyInfo
+    assembly.s_type = 20
+    assembly.next = null_handle()
+    assembly.flags = 0
+    assembly.topology = 3
+    assembly.restart = 0
+    viewport_state_storage := memory::AbiStorage::new(sizeof(VkViewportInfo))
+    viewport_state := viewport_state_storage.pointer as *VkViewportInfo
+    viewport_state.s_type = 22
+    viewport_state.next = null_handle()
+    viewport_state.flags = 0
+    viewport_state.viewport_count = 1
+    viewport_state.viewports = null_handle()
+    viewport_state.scissor_count = 1
+    viewport_state.scissors = null_handle()
+    raster_storage := memory::AbiStorage::new(sizeof(VkRasterInfo))
+    raster := raster_storage.pointer as *VkRasterInfo
+    raster.s_type = 23
+    raster.next = null_handle()
+    raster.flags = 0
+    raster.depth_clamp = 0
+    raster.discard = 0
+    raster.polygon = 0
+    raster.cull = 0
+    raster.front = 0
+    raster.bias_enable = 0
+    raster.bias_const = 0.0
+    raster.bias_clamp = 0.0
+    raster.bias_slope = 0.0
+    raster.line_width = 1.0
     when push_size == 224 { raster.cull = 2 raster.front = 0 }
-    mut multi := VkSampleInfo {
-        s_type: 24,
-        next: null_handle(),
-        flags: 0,
-        samples: 1,
-        shading: 0,
-        min_shading: 0.0,
-        mask: null_handle(),
-        alpha_to_coverage: 0,
-        alpha_to_one: 0,
-    }
+    multi_storage := memory::AbiStorage::new(sizeof(VkSampleInfo))
+    multi := multi_storage.pointer as *VkSampleInfo
+    multi.s_type = 24
+    multi.next = null_handle()
+    multi.flags = 0
+    multi.samples = 1
+    multi.shading = 0
+    multi.min_shading = 0.0
+    multi.mask = null_handle()
+    multi.alpha_to_coverage = 0
+    multi.alpha_to_one = 0
     mut blend_attachment := VkBlendAttachment {
         enable: 0,
         src_color: 0,
@@ -1263,82 +1365,86 @@ fun make_pipeline(device: *u8, layout_fn: *u8, pipeline_fn: *u8, pass: *u8, vert
         alpha_op: 0,
         mask: 15,
     }
-    mut blend := VkBlendInfo {
-        s_type: 26,
-        next: null_handle(),
-        flags: 0,
-        logic_enable: 0,
-        logic: 0,
-        attachment_count: 1,
-        attachments: (&raw blend_attachment) as *u8,
-        c0: 0.0,
-        c1: 0.0,
-        c2: 0.0,
-        c3: 0.0,
-    }
+    blend_storage := memory::AbiStorage::new(sizeof(VkBlendInfo))
+    blend := blend_storage.pointer as *VkBlendInfo
+    blend.s_type = 26
+    blend.next = null_handle()
+    blend.flags = 0
+    blend.logic_enable = 0
+    blend.logic = 0
+    blend.attachment_count = 1
+    blend.attachments = (&raw blend_attachment) as *u8
+    blend.c0 = 0.0
+    blend.c1 = 0.0
+    blend.c2 = 0.0
+    blend.c3 = 0.0
     mut dynamic_states := VkDynamicPair { viewport: 0, scissor: 1 }
-    mut dynamic := VkDynamicInfo {
-        s_type: 27,
-        next: null_handle(),
-        flags: 0,
-        count: 2,
-        states: (&raw dynamic_states) as *u8,
-    }
-    mut depth_state := VkDepthInfo {
-        s_type: 25,
-        next: null_handle(),
-        flags: 0,
-        test: depth_test,
-        write: depth_write,
-        compare: depth_compare,
-        bounds_test: 0,
-        stencil_test: 0,
-        front: VkStencilOp { fail: 0, pass: 0, depth_fail: 0, compare: 0, compare_mask: 0, write_mask: 0, reference: 0 },
-        back: VkStencilOp { fail: 0, pass: 0, depth_fail: 0, compare: 0, compare_mask: 0, write_mask: 0, reference: 0 },
-        min_bounds: 0.0,
-        max_bounds: 1.0,
-    }
+    dynamic_storage := memory::AbiStorage::new(sizeof(VkDynamicInfo))
+    dynamic := dynamic_storage.pointer as *VkDynamicInfo
+    dynamic.s_type = 27
+    dynamic.next = null_handle()
+    dynamic.flags = 0
+    dynamic.count = 2
+    dynamic.states = (&raw dynamic_states) as *u8
+    depth_state_storage := memory::AbiStorage::new(sizeof(VkDepthInfo))
+    depth_state := depth_state_storage.pointer as *VkDepthInfo
+    depth_state.s_type = 25
+    depth_state.next = null_handle()
+    depth_state.flags = 0
+    depth_state.test = depth_test
+    depth_state.write = depth_write
+    depth_state.compare = depth_compare
+    depth_state.bounds_test = 0
+    depth_state.stencil_test = 0
+    depth_state.front = VkStencilOp { fail: 0, pass: 0, depth_fail: 0, compare: 0, compare_mask: 0, write_mask: 0, reference: 0 }
+    depth_state.back = VkStencilOp { fail: 0, pass: 0, depth_fail: 0, compare: 0, compare_mask: 0, write_mask: 0, reference: 0 }
+    depth_state.min_bounds = 0.0
+    depth_state.max_bounds = 1.0
     mut push_range := VkPushRange { stages: 17, offset: 0, size: push_size }
-    mut layout_info := VkLayoutInfo {
-        s_type: 30,
-        next: null_handle(),
-        flags: 0,
-        set_count: 0,
-        sets: null_handle(),
-        push_count: 1,
-        push: (&raw push_range) as *u8,
-    }
+    layout_info_storage := memory::AbiStorage::new(sizeof(VkLayoutInfo))
+    layout_info := layout_info_storage.pointer as *VkLayoutInfo
+    layout_info.s_type = 30
+    layout_info.next = null_handle()
+    layout_info.flags = 0
+    layout_info.set_count = 0
+    layout_info.sets = null_handle()
+    layout_info.push_count = 1
+    layout_info.push = (&raw push_range) as *u8
     mut descriptor_layout := set_layout
     when !pointer_is_null(set_layout) { layout_info.set_count = 1 layout_info.sets = (&raw descriptor_layout) as *u8 }
     layout_call: VkCreateLayoutFn = layout_fn as VkCreateLayoutFn
-    mut layout_out := VkOut { value: null_handle() }
-    layout_result := layout_call(device, &raw mut layout_info, null_handle(), &raw mut layout_out)
+    layout_out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    layout_out := layout_out_storage.pointer as *VkOut
+    layout_out.value = null_handle()
+    layout_result := layout_call(device, layout_info, null_handle(), layout_out)
     bundle.layout = created(layout_result, layout_out)
     when pointer_is_null(bundle.layout) { return bundle }
-    mut pipe := VkPipelineInfo {
-        s_type: 28,
-        next: null_handle(),
-        flags: 0,
-        stage_count: 2,
-        stages: (&raw stages) as *u8,
-        vertex: (&raw vertex_info) as *u8,
-        assembly: (&raw assembly) as *u8,
-        tessellation: null_handle(),
-        viewport: (&raw viewport_state) as *u8,
-        raster: (&raw raster) as *u8,
-        multi: (&raw multi) as *u8,
-        depth: (&raw depth_state) as *u8,
-        blend: (&raw blend) as *u8,
-        dynamic: (&raw dynamic) as *u8,
-        layout: bundle.layout,
-        pass: pass,
-        subpass: 0,
-        base: null_handle(),
-        base_index: -1,
-    }
+    pipe_storage := memory::AbiStorage::new(sizeof(VkPipelineInfo))
+    pipe := pipe_storage.pointer as *VkPipelineInfo
+    pipe.s_type = 28
+    pipe.next = null_handle()
+    pipe.flags = 0
+    pipe.stage_count = 2
+    pipe.stages = (stages) as *u8
+    pipe.vertex = (vertex_info) as *u8
+    pipe.assembly = (assembly) as *u8
+    pipe.tessellation = null_handle()
+    pipe.viewport = (viewport_state) as *u8
+    pipe.raster = (raster) as *u8
+    pipe.multi = (multi) as *u8
+    pipe.depth = (depth_state) as *u8
+    pipe.blend = (blend) as *u8
+    pipe.dynamic = (dynamic) as *u8
+    pipe.layout = bundle.layout
+    pipe.pass = pass
+    pipe.subpass = 0
+    pipe.base = null_handle()
+    pipe.base_index = -1
     pipeline_call: VkCreatePipelinesFn = pipeline_fn as VkCreatePipelinesFn
-    mut pipe_out := VkOut { value: null_handle() }
-    pipe_result := pipeline_call(device, null_handle(), 1, &raw mut pipe, null_handle(), &raw mut pipe_out)
+    pipe_out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    pipe_out := pipe_out_storage.pointer as *VkOut
+    pipe_out.value = null_handle()
+    pipe_result := pipeline_call(device, null_handle(), 1, pipe, null_handle(), pipe_out)
     bundle.pipeline = created(pipe_result, pipe_out)
     return bundle
 }
@@ -1346,29 +1452,50 @@ fun make_pipeline(device: *u8, layout_fn: *u8, pipeline_fn: *u8, pass: *u8, vert
 fun make_commands(device: *u8, pool_fn: *u8, alloc_fn: *u8, family: u32) -> VkOnePtr {
     mut holder := VkOnePtr { value: null_handle() }
     when pointer_is_null(pool_fn) || pointer_is_null(alloc_fn) { return holder }
-    mut pool_info := VkPoolInfo { s_type: 39, next: null_handle(), flags: 2, family: family }
+    pool_info_storage := memory::AbiStorage::new(sizeof(VkPoolInfo))
+    pool_info := pool_info_storage.pointer as *VkPoolInfo
+    pool_info.s_type = 39
+    pool_info.next = null_handle()
+    pool_info.flags = 2
+    pool_info.family = family
     pool_call: VkCreatePoolFn = pool_fn as VkCreatePoolFn
-    mut pool_out := VkOut { value: null_handle() }
-    pool_result := pool_call(device, &raw mut pool_info, null_handle(), &raw mut pool_out)
+    pool_out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    pool_out := pool_out_storage.pointer as *VkOut
+    pool_out.value = null_handle()
+    pool_result := pool_call(device, pool_info, null_handle(), pool_out)
     holder.value = created(pool_result, pool_out)
     return holder
 }
 
 fun allocate_command(device: *u8, alloc_fn: *u8, pool: *u8) -> *u8 {
     when pointer_is_null(alloc_fn) || pointer_is_null(pool) { return null_handle() }
-    mut info := VkCommandAlloc { s_type: 40, next: null_handle(), pool: pool, level: 0, count: 1 }
+    info_storage := memory::AbiStorage::new(sizeof(VkCommandAlloc))
+    info := info_storage.pointer as *VkCommandAlloc
+    info.s_type = 40
+    info.next = null_handle()
+    info.pool = pool
+    info.level = 0
+    info.count = 1
     call: VkAllocCmdFn = alloc_fn as VkAllocCmdFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, out)
     return created(result, out)
 }
 
 fun make_semaphore(device: *u8, create: *u8) -> *u8 {
     when pointer_is_null(create) { return null_handle() }
-    mut info := VkSemaphoreInfo { s_type: 9, next: null_handle(), flags: 0 }
+    info_storage := memory::AbiStorage::new(sizeof(VkSemaphoreInfo))
+    info := info_storage.pointer as *VkSemaphoreInfo
+    info.s_type = 9
+    info.next = null_handle()
+    info.flags = 0
     call: VkCreateSemFn = create as VkCreateSemFn
-    mut out := VkOut { value: null_handle() }
-    result := call(device, &raw mut info, null_handle(), &raw mut out)
+    out_storage := memory::AbiStorage::new(sizeof(VkOut))
+    out := out_storage.pointer as *VkOut
+    out.value = null_handle()
+    result := call(device, info, null_handle(), out)
     return created(result, out)
 }
 
@@ -1430,39 +1557,49 @@ fun submit_present(
     wait_fn: *u8
 ) {
     when pointer_is_null(submit_fn) || pointer_is_null(queue) { return }
-    mut wait := VkOnePtr { value: image_available }
-    mut signal := VkOnePtr { value: render_finished }
-    mut cmd := VkOnePtr { value: command }
+    wait_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+    wait := wait_storage.pointer as *VkOnePtr
+    wait.value = image_available
+    signal_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+    signal := signal_storage.pointer as *VkOnePtr
+    signal.value = render_finished
+    cmd_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+    cmd := cmd_storage.pointer as *VkOnePtr
+    cmd.value = command
     mut stage: u32 = 1024
-    mut info := VkSubmitInfo {
-        s_type: 4,
-        next: null_handle(),
-        wait_count: 1,
-        waits: (&raw wait) as *u8,
-        stages: (&raw stage) as *u8,
-        cmd_count: command_count,
-        cmds: (&raw cmd) as *u8,
-        signal_count: 1,
-        signals: (&raw signal) as *u8,
-    }
+    info_storage := memory::AbiStorage::new(sizeof(VkSubmitInfo))
+    info := info_storage.pointer as *VkSubmitInfo
+    info.s_type = 4
+    info.next = null_handle()
+    info.wait_count = 1
+    info.waits = (wait) as *u8
+    info.stages = (&raw stage) as *u8
+    info.cmd_count = command_count
+    info.cmds = (cmd) as *u8
+    info.signal_count = 1
+    info.signals = (signal) as *u8
     submit: VkSubmitFn = submit_fn as VkSubmitFn
-    submit(queue, 1, &raw mut info, null_handle())
+    submit(queue, 1, info, null_handle())
     when !pointer_is_null(present_fn) && !pointer_is_null(swapchain) {
-        mut chain := VkOnePtr { value: swapchain }
-        mut present_wait := VkOnePtr { value: render_finished }
+        chain_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+        chain := chain_storage.pointer as *VkOnePtr
+        chain.value = swapchain
+        present_wait_storage := memory::AbiStorage::new(sizeof(VkOnePtr))
+        present_wait := present_wait_storage.pointer as *VkOnePtr
+        present_wait.value = render_finished
         mut index: u32 = image_index
-        mut present_info := VkPresentInfo {
-            s_type: 1000001001,
-            next: null_handle(),
-            wait_count: 1,
-            waits: (&raw present_wait) as *u8,
-            swapchain_count: 1,
-            swapchains: (&raw chain) as *u8,
-            indices: (&raw index) as *u8,
-            results: null_handle(),
-        }
+        present_info_storage := memory::AbiStorage::new(sizeof(VkPresentInfo))
+        present_info := present_info_storage.pointer as *VkPresentInfo
+        present_info.s_type = 1000001001
+        present_info.next = null_handle()
+        present_info.wait_count = 1
+        present_info.waits = (present_wait) as *u8
+        present_info.swapchain_count = 1
+        present_info.swapchains = (chain) as *u8
+        present_info.indices = (&raw index) as *u8
+        present_info.results = null_handle()
         present: VkPresentFn = present_fn as VkPresentFn
-        present(queue, &raw mut present_info)
+        present(queue, present_info)
     }
     when !pointer_is_null(wait_fn) {
         queue_idle: VkQueueWaitFn = wait_fn as VkQueueWaitFn
@@ -1761,7 +1898,7 @@ extend Gpu {
         when pointer_is_null(self.resources as *u8) { return }
         direction := light.direction.normalized()
         context := self.resources
-        when direction.length_squared() == (0.0 as f32) { context.sun_x = 0.0 context.sun_y = -1.0 context.sun_z = 0.0 context.sun_intensity = 0.0 return }
+        when !(direction.length_squared() > (0.0 as f32)) { context.sun_x = 0.0 context.sun_y = -1.0 context.sun_z = 0.0 context.sun_intensity = 0.0 return }
         context.sun_x = direction.x context.sun_y = direction.y context.sun_z = direction.z
         context.sun_intensity = math::scalar_max(light.intensity, 0.0) context.sun_color = packed_color(light.color)
     }
@@ -1769,24 +1906,27 @@ extend Gpu {
     pub fun set_fog(self, fog: three_d::Fog) {
         when pointer_is_null(self.resources as *u8) { return }
         context := self.resources
-        context.fog = fog
+        context.fog_r = channel(fog.color.r) context.fog_g = channel(fog.color.g) context.fog_b = channel(fog.color.b)
+        context.fog_start = fog.start context.fog_end = fog.end context.fog_enabled = fog.enabled
     }
     // Point light for later 3D draws. Intensity 0 turns it off.
     pub fun set_point_light(self, light: three_d::PointLight) {
         when pointer_is_null(self.resources as *u8) { return }
         context := self.resources
-        context.point_light = light
+        context.point_x = light.position.x context.point_y = light.position.y context.point_z = light.position.z
+        context.point_radius = light.radius context.point_intensity = light.intensity
+        context.point_r = channel(light.color.r) context.point_g = channel(light.color.g) context.point_b = channel(light.color.b)
     }
-    // Opens a Vulkan device for this Win32 window. Drawing stays on the frames begin() returns.
+    // Opens Vulkan for a Rynix window backend handle. Drawing stays on the frames begin() returns.
     pub fun open(hwnd: *u8) -> Gpu {
         when pointer_is_null(hwnd) { return blank_gpu(null_handle()) }
-        library := load_library("vulkan-1.dll")
+        library := when system::os() == "linux" { load_library("libvulkan.so.1") } else { load_library("vulkan-1.dll") }
         when pointer_is_null(library) { return blank_gpu(null_handle()) }
         mut gpu := blank_gpu(library)
         gpu.hwnd = hwnd
         gpu.get_instance = load_symbol(gpu.library, "vkGetInstanceProcAddr")
         when pointer_is_null(gpu.get_instance) { return gpu }
-        gpu.instance = make_instance(gpu.get_instance)
+        gpu.instance = make_instance(gpu.get_instance, hwnd)
         when pointer_is_null(gpu.instance) { return gpu }
         gpu.surface = make_surface(gpu.get_instance, gpu.instance, hwnd)
         when pointer_is_null(gpu.surface) { return gpu }
@@ -1843,7 +1983,8 @@ extend Gpu {
         when pointer_is_null(gpu.cube_vertex) || pointer_is_null(gpu.cube_fragment) { return gpu }
         gpu.resources = mesh_backend::open(gpu.get_device, gpu.device, gpu.physical, gpu.get_instance, gpu.instance, gpu.queue, gpu.family)
         when pointer_is_null(gpu.resources as *u8) { return gpu }
-        cube_bundle := make_pipeline(gpu.device, layout_fn, pipeline_fn, gpu.render_pass, gpu.cube_vertex, gpu.cube_fragment, 1, 1, 1, 224, gpu.resources.set_layout)
+        resources := gpu.resources
+        cube_bundle := make_pipeline(gpu.device, layout_fn, pipeline_fn, gpu.render_pass, gpu.cube_vertex, gpu.cube_fragment, 1, 1, 1, 224, resources.set_layout)
         gpu.cube_layout = cube_bundle.layout
         gpu.cube_pipeline = cube_bundle.pipeline
         when pointer_is_null(gpu.cube_pipeline) || pointer_is_null(gpu.cube_layout) { return gpu }
@@ -2002,21 +2143,21 @@ extend Gpu {
 
     fun start_pass(self, framebuffer: *u8) -> i32 {
         mut area := VkRect { x: 0, y: 0, w: self.width, h: self.height }
-        mut clear := VkClearPair {
-            color: VkClear { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
-            depth: VkClearDepth { depth: 1.0, stencil: 0, pad0: 0, pad1: 0 },
-        }
-        mut info := VkPassBegin {
-            s_type: 43,
-            next: null_handle(),
-            pass: self.render_pass,
-            framebuffer: framebuffer,
-            area: area,
-            clear_count: 2,
-            clears: (&raw clear) as *u8,
-        }
+        clear_storage := memory::AbiStorage::new(sizeof(VkClearPair))
+        clear := clear_storage.pointer as *VkClearPair
+        clear.color = VkClear { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        clear.depth = VkClearDepth { depth: 1.0, stencil: 0, pad0: 0, pad1: 0 }
+        info_storage := memory::AbiStorage::new(sizeof(VkPassBegin))
+        info := info_storage.pointer as *VkPassBegin
+        info.s_type = 43
+        info.next = null_handle()
+        info.pass = self.render_pass
+        info.framebuffer = framebuffer
+        info.area = area
+        info.clear_count = 2
+        info.clears = (clear) as *u8
         call: VkBeginPassFn = self.begin_pass as VkBeginPassFn
-        call(self.command, &raw mut info, 0)
+        call(self.command, info, 0)
         return 0
     }
 
@@ -2062,8 +2203,13 @@ extend Gpu {
         mut recording: u32 = 0
         mut started: u32 = 0
         begin_command: VkBeginCmdFn = self.begin_command as VkBeginCmdFn
-        mut begin_info := VkCommandBegin { s_type: 42, next: null_handle(), flags: 1, inherit: null_handle() }
-        when begin_command(self.command, &raw mut begin_info) == (0 as i32) {
+        begin_info_storage := memory::AbiStorage::new(sizeof(VkCommandBegin))
+        begin_info := begin_info_storage.pointer as *VkCommandBegin
+        begin_info.s_type = 42
+        begin_info.next = null_handle()
+        begin_info.flags = 1
+        begin_info.inherit = null_handle()
+        when begin_command(self.command, begin_info) == (0 as i32) {
             recording = 1
             framebuffer := pick4(index, self.fb0, self.fb1, self.fb2, self.fb3)
             when !pointer_is_null(framebuffer) {
@@ -2199,21 +2345,21 @@ extend Frame {
         model := math::Mat4::translation(center.x, center.y, center.z).mul(math::Mat4::rotation_y(yaw).mul(math::Mat4::scale(size.x, size.y, size.z)))
         context := self.resources
         // Fog and the point light are read by the fragment shader, so they go in the push block here.
-        fog := context.fog
-        light := context.point_light
         mut fog_on: f32 = 0.0
-        when fog.enabled { fog_on = 1.0 }
+        when context.fog_enabled { fog_on = 1.0 }
+        view_projection := camera.view_projection_for(self.width, self.height)
+        mvp := view_projection.mul(model)
         mut push := MeshPush {
-            mvp: camera.view_projection_for(self.width, self.height).mul(model), yaw: yaw, sx: size.x, sy: size.y, sz: size.z,
+            m0: mvp.c0, m1: mvp.c1, m2: mvp.c2, m3: mvp.c3, m4: mvp.c4, m5: mvp.c5, m6: mvp.c6, m7: mvp.c7, m8: mvp.c8, m9: mvp.c9, m10: mvp.c10, m11: mvp.c11, m12: mvp.c12, m13: mvp.c13, m14: mvp.c14, m15: mvp.c15, yaw: yaw, sx: size.x, sy: size.y, sz: size.z,
             sun_x: context.sun_x, sun_y: context.sun_y, sun_z: context.sun_z, sun_intensity: context.sun_intensity,
             ambient_r: context.ambient_r, ambient_g: context.ambient_g, ambient_b: context.ambient_b, ambient_intensity: context.ambient_intensity,
             base_color: packed_color(material.base_color), sun_color: context.sun_color, pad0: 0, pad1: 0,
             origin_x: center.x, origin_y: center.y, origin_z: center.z, origin_pad: 0.0,
             eye_x: camera.eye.x, eye_y: camera.eye.y, eye_z: camera.eye.z, eye_pad: 0.0,
-            point_x: light.position.x, point_y: light.position.y, point_z: light.position.z, point_radius: light.radius,
-            point_r: channel(light.color.r), point_g: channel(light.color.g), point_b: channel(light.color.b), point_intensity: light.intensity,
-            fog_r: channel(fog.color.r), fog_g: channel(fog.color.g), fog_b: channel(fog.color.b), fog_enabled: fog_on,
-            fog_start: fog.start, fog_end: fog.end, fog_pad0: 0.0, fog_pad1: 0.0,
+            point_x: context.point_x, point_y: context.point_y, point_z: context.point_z, point_radius: context.point_radius,
+            point_r: context.point_r, point_g: context.point_g, point_b: context.point_b, point_intensity: context.point_intensity,
+            fog_r: context.fog_r, fog_g: context.fog_g, fog_b: context.fog_b, fog_enabled: fog_on,
+            fog_start: context.fog_start, fog_end: context.fog_end, fog_pad0: 0.0, fog_pad1: 0.0,
         }
         bind: VkBindPipelineFn = self.bind_pipeline as VkBindPipelineFn
         bind(self.command, 0, self.cube_pipeline)

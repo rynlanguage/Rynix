@@ -1,0 +1,157 @@
+// Native Linux PCM output through the ALSA and POSIX system ABIs.
+// A Ryn worker feeds nonblocking PCM; Output owns and joins it before freeing data.
+use rynix::memory
+use std::time
+#[repr(C)]
+pub struct LinuxAudioState {
+    pub library: *u8, pub pcm: *u8, pub data: *u8, pub capacity: u64,
+    pub samples: u64, pub written: u64, pub playing: bool, pub failed: bool,
+    pthread_library: *u8, mutex: *u8, worker: u64, shutdown: bool,
+}
+type AlsaOpenFn = extern "C" fun(**u8, *u8, i32, i32) -> i32
+type AlsaParamsFn = extern "C" fun(*u8, i32, i32, u32, u32, i32, u32) -> i32
+type AlsaPcmFn = extern "C" fun(*u8) -> i32
+type AlsaWriteFn = extern "C" fun(*u8, *u8, u64) -> i64
+type AlsaRecoverFn = extern "C" fun(*u8, i32, i32) -> i32
+type AlsaWorkerFn = extern "C" fun(*u8) -> *u8
+type AlsaThreadCreateFn = extern "C" fun(*u64, *u8, AlsaWorkerFn, *u8) -> i32
+type AlsaThreadJoinFn = extern "C" fun(u64, *u8) -> i32
+type AlsaMutexInitFn = extern "C" fun(*u8, *u8) -> i32
+type AlsaMutexFn = extern "C" fun(*u8) -> i32
+#[repr(C)]
+struct AlsaDeviceName { bytes: [u8; 8] }
+fun lock(state: *LinuxAudioState) {
+    call: AlsaMutexFn = load_symbol(state.pthread_library, "pthread_mutex_lock") as AlsaMutexFn
+    call(state.mutex)
+}
+fun unlock(state: *LinuxAudioState) {
+    call: AlsaMutexFn = load_symbol(state.pthread_library, "pthread_mutex_unlock") as AlsaMutexFn
+    call(state.mutex)
+}
+pub fun alsa_open() -> *LinuxAudioState {
+    library := load_library("libasound.so.2")
+    when pointer_is_null(library) { return 0 as *LinuxAudioState }
+    when !memory::has_symbol(library, "snd_pcm_open") || !memory::has_symbol(library, "snd_pcm_set_params") { unload_library(library) return 0 as *LinuxAudioState }
+    native_open: AlsaOpenFn = load_symbol(library, "snd_pcm_open") as AlsaOpenFn
+    params: AlsaParamsFn = load_symbol(library, "snd_pcm_set_params") as AlsaParamsFn
+    close: AlsaPcmFn = load_symbol(library, "snd_pcm_close") as AlsaPcmFn
+    mut name := AlsaDeviceName { bytes: [100, 101, 102, 97, 117, 108, 116, 0] }
+    mut pcm := 0 as *u8
+    when native_open(&raw mut pcm, (&raw name) as *u8, 0, 1) < 0 { unload_library(library) return 0 as *LinuxAudioState }
+    // S16_LE, RW_INTERLEAVED, mono, 44100 Hz, resampling allowed, 100 ms buffer.
+    when params(pcm, 2, 3, 1, 44100, 1, 100000) < 0 { close(pcm) unload_library(library) return 0 as *LinuxAudioState }
+    state := memory::allocate(sizeof(LinuxAudioState)) as *LinuxAudioState
+    when pointer_is_null(state as *u8) { close(pcm) unload_library(library) return state }
+    state.library = library state.pcm = pcm
+    state.pthread_library = load_library("libpthread.so.0")
+    when pointer_is_null(state.pthread_library) { close(pcm) unload_library(library) memory::release(state as *u8) return 0 as *LinuxAudioState }
+    // pthread_mutex_t is 40 bytes on the supported glibc x86-64 ABI. Reserve 64.
+    state.mutex = memory::allocate(64)
+    init: AlsaMutexInitFn = load_symbol(state.pthread_library, "pthread_mutex_init") as AlsaMutexInitFn
+    when pointer_is_null(state.mutex) {
+        unload_library(state.pthread_library) close(pcm) unload_library(library) memory::release(state as *u8) return 0 as *LinuxAudioState
+    }
+    when init(state.mutex, 0 as *u8) != 0 {
+        memory::release(state.mutex) unload_library(state.pthread_library) close(pcm) unload_library(library) memory::release(state as *u8) return 0 as *LinuxAudioState
+    }
+    create: AlsaThreadCreateFn = load_symbol(state.pthread_library, "pthread_create") as AlsaThreadCreateFn
+    callback: AlsaWorkerFn = worker as AlsaWorkerFn
+    mut thread: u64 = 0
+    when create(&raw mut thread, 0 as *u8, callback, state as *u8) != 0 {
+        destroy: AlsaMutexFn = load_symbol(state.pthread_library, "pthread_mutex_destroy") as AlsaMutexFn
+        destroy(state.mutex) memory::release(state.mutex) unload_library(state.pthread_library) close(pcm) unload_library(library) memory::release(state as *u8)
+        return 0 as *LinuxAudioState
+    }
+    state.worker = thread
+    return state
+}
+fun stop_locked(state: *LinuxAudioState) {
+    drop: AlsaPcmFn = load_symbol(state.library, "snd_pcm_drop") as AlsaPcmFn
+    prepare: AlsaPcmFn = load_symbol(state.library, "snd_pcm_prepare") as AlsaPcmFn
+    drop(state.pcm) prepare(state.pcm)
+    state.playing = false state.failed = false state.samples = 0 state.written = 0
+}
+pub fun alsa_stop(state: *LinuxAudioState) { lock(state) stop_locked(state) unlock(state) }
+pub fun alsa_reserve(state: *LinuxAudioState, samples: u64) -> bool {
+    lock(state)
+    stop_locked(state)
+    when samples == 0 || samples > 134217728 { unlock(state) return false }
+    bytes := samples * 2
+    when bytes > state.capacity {
+        memory::release(state.data)
+        state.data = memory::allocate(bytes)
+        state.capacity = bytes
+    }
+    when pointer_is_null(state.data) { state.capacity = 0 unlock(state) return false }
+    state.samples = samples state.written = 0
+    unlock(state)
+    return true
+}
+pub fun alsa_start(state: *LinuxAudioState) -> bool {
+    lock(state)
+    state.playing = true
+    pump_locked(state)
+    accepted := !state.failed
+    unlock(state)
+    return accepted
+}
+// This is a status query. Feeding and draining do not depend on callers polling.
+pub fun alsa_pump(state: *LinuxAudioState) -> bool {
+    lock(state)
+    playing := state.playing
+    unlock(state)
+    return playing
+}
+fun pump_locked(state: *LinuxAudioState) {
+    when !state.playing { return }
+    write: AlsaWriteFn = load_symbol(state.library, "snd_pcm_writei") as AlsaWriteFn
+    recover: AlsaRecoverFn = load_symbol(state.library, "snd_pcm_recover") as AlsaRecoverFn
+    when state.written < state.samples {
+        data := (state.data as u64 + state.written * 2) as *u8
+        count := write(state.pcm, data, state.samples - state.written)
+        when count > 0 { state.written += count as u64 }
+        when count < 0 && count != -11 {
+            when recover(state.pcm, count as i32, 1) < 0 { state.playing = false state.failed = true return }
+        }
+    }
+    pcm_state: AlsaPcmFn = load_symbol(state.library, "snd_pcm_state") as AlsaPcmFn
+    when state.written > 0 && pcm_state(state.pcm) == 2 {
+        native_start: AlsaPcmFn = load_symbol(state.library, "snd_pcm_start") as AlsaPcmFn
+        native_start(state.pcm)
+    }
+    when state.written >= state.samples {
+        drain: AlsaPcmFn = load_symbol(state.library, "snd_pcm_drain") as AlsaPcmFn
+        result := drain(state.pcm)
+        when result == 0 { state.playing = false }
+        when result < 0 && result != -11 { state.playing = false state.failed = true }
+    }
+}
+fun worker(userdata: *u8) -> *u8 {
+    state := userdata as *LinuxAudioState
+    while true {
+        lock(state)
+        when state.shutdown { unlock(state) return 0 as *u8 }
+        pump_locked(state)
+        unlock(state)
+        time::sleep(2)
+    }
+    return 0 as *u8
+}
+pub fun alsa_destroy(state: *LinuxAudioState) {
+    when pointer_is_null(state as *u8) { return }
+    lock(state)
+    state.shutdown = true
+    stop_locked(state)
+    unlock(state)
+    join: AlsaThreadJoinFn = load_symbol(state.pthread_library, "pthread_join") as AlsaThreadJoinFn
+    join(state.worker, 0 as *u8)
+    destroy: AlsaMutexFn = load_symbol(state.pthread_library, "pthread_mutex_destroy") as AlsaMutexFn
+    destroy(state.mutex)
+    memory::release(state.mutex)
+    unload_library(state.pthread_library)
+    close: AlsaPcmFn = load_symbol(state.library, "snd_pcm_close") as AlsaPcmFn
+    close(state.pcm)
+    memory::release(state.data)
+    unload_library(state.library)
+    memory::release(state as *u8)
+}

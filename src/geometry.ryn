@@ -1,0 +1,131 @@
+// CPU geometry queries. This module has no window, renderer or platform dependency.
+use rynix::math
+use std::math as scalar
+
+pub struct Aabb { pub min: math::Vec3, pub max: math::Vec3 }
+extend Aabb {
+    pub fun new(min: math::Vec3, max: math::Vec3) -> Aabb => Aabb { min: min, max: max }
+    pub fun center(self) -> math::Vec3 {
+        low := self.min.mul(0.5)
+        high := self.max.mul(0.5)
+        return low.add(high)
+    }
+    pub fun size(self) -> math::Vec3 => self.max.sub(self.min)
+    pub fun translated(self, offset: math::Vec3) -> Aabb {
+        low := self.min.add(offset)
+        high := self.max.add(offset)
+        return Aabb::new(low, high)
+    }
+    // The smallest box enclosing both inputs; inputs should be valid boxes.
+    pub fun merged(self, other: Aabb) -> Aabb {
+        low := math::Vec3::new(math::scalar_min(self.min.x, other.min.x), math::scalar_min(self.min.y, other.min.y), math::scalar_min(self.min.z, other.min.z))
+        high := math::Vec3::new(math::scalar_max(self.max.x, other.max.x), math::scalar_max(self.max.y, other.max.y), math::scalar_max(self.max.z, other.max.z))
+        return Aabb::new(low, high)
+    }
+    // Call on a valid box. Interior points are unchanged.
+    pub fun closest_point(self, point: math::Vec3) -> math::Vec3 {
+        return math::Vec3::new(math::clamp_value(point.x, self.min.x, self.max.x), math::clamp_value(point.y, self.min.y, self.max.y), math::clamp_value(point.z, self.min.z, self.max.z))
+    }
+    pub fun is_valid(self) -> bool => self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z
+    pub fun contains(self, point: math::Vec3) -> bool => self.is_valid() && point.x >= self.min.x && point.x <= self.max.x && point.y >= self.min.y && point.y <= self.max.y && point.z >= self.min.z && point.z <= self.max.z
+    pub fun intersects(self, other: Aabb) -> bool => self.is_valid() && other.is_valid() && self.min.x <= other.max.x && self.max.x >= other.min.x && self.min.y <= other.max.y && self.max.y >= other.min.y && self.min.z <= other.max.z && self.max.z >= other.min.z
+}
+pub struct SphereCollider { pub center: math::Vec3, pub radius: f32 }
+extend SphereCollider {
+    pub fun new(center: math::Vec3, radius: f32) -> SphereCollider => SphereCollider { center: center, radius: radius }
+    pub fun bounds(self) -> Aabb {
+        extent := math::Vec3::new(self.radius, self.radius, self.radius)
+        low := self.center.sub(extent)
+        high := self.center.add(extent)
+        return Aabb::new(low, high)
+    }
+    pub fun intersects_aabb(self, box: Aabb) -> bool {
+        when !(self.radius >= (0.0 as f32)) || !box.is_valid() { return false }
+        closest := box.closest_point(self.center)
+        offset := self.center.sub(closest)
+        return offset.length_squared() <= self.radius * self.radius
+    }
+    pub fun contains(self, point: math::Vec3) -> bool { offset := self.center.sub(point) return self.radius >= (0.0 as f32) && offset.length_squared() <= self.radius * self.radius }
+    pub fun intersects(self, other: SphereCollider) -> bool {
+        when self.radius < (0.0 as f32) || other.radius < (0.0 as f32) { return false }
+        radius := self.radius + other.radius
+        return self.center.sub(other.center).length_squared() <= radius * radius
+    }
+}
+pub struct Ray { pub origin: math::Vec3, pub direction: math::Vec3 }
+extend Ray {
+    pub fun new(origin: math::Vec3, direction: math::Vec3) -> Ray {
+        mut unit := math::Vec3::ZERO
+        when direction.length_squared() > (0.00000001 as f32) { unit = direction.normalized() }
+        return Ray { origin: origin, direction: unit }
+    }
+    pub fun at(self, distance: f32) -> math::Vec3 {
+        offset := self.direction.mul(distance)
+        return self.origin.add(offset)
+    }
+    pub fun intersect_plane(self, point: math::Vec3, normal: math::Vec3) -> Option<f32> {
+        denominator := self.direction.dot(normal)
+        when denominator > (-0.000001 as f32) && denominator < (0.000001 as f32) { return Option::None }
+        distance := point.sub(self.origin).dot(normal) / denominator
+        when distance < (0.0 as f32) { return Option::None }
+        return Option::Some(distance)
+    }
+    // Inside hits return zero, like intersect_aabb. Tangency counts as a hit.
+    pub fun intersect_sphere(self, sphere: SphereCollider) -> Option<f32> {
+        a := self.direction.length_squared()
+        when !(a > (0.00000001 as f32)) || !(sphere.radius >= (0.0 as f32)) { return Option::None }
+        offset := self.origin.sub(sphere.center)
+        c := offset.length_squared() - sphere.radius * sphere.radius
+        when c <= (0.0 as f32) { return Option::Some(0.0) }
+        b := offset.dot(self.direction)
+        when b > (0.0 as f32) { return Option::None }
+        discriminant := b * b - a * c
+        when discriminant < (0.0 as f32) { return Option::None }
+        root := scalar::sqrt(discriminant as f64) as f32
+        distance := ((0.0 as f32) - b - root) / a
+        return Option::Some(distance)
+    }
+    // Double-sided Moller-Trumbore query. Edges count; degenerate/parallel
+    // triangles and intersections behind the origin are rejected.
+    pub fun intersect_triangle(self, a: math::Vec3, b: math::Vec3, c: math::Vec3) -> Option<f32> {
+        edge1 := b.sub(a)
+        edge2 := c.sub(a)
+        p := self.direction.cross(edge2)
+        determinant := edge1.dot(p)
+        when determinant > (-0.000001 as f32) && determinant < (0.000001 as f32) { return Option::None }
+        inverse := (1.0 as f32) / determinant
+        offset := self.origin.sub(a)
+        u := offset.dot(p) * inverse
+        when u < (0.0 as f32) || u > (1.0 as f32) { return Option::None }
+        q := offset.cross(edge1)
+        v := self.direction.dot(q) * inverse
+        when v < (0.0 as f32) || u + v > (1.0 as f32) { return Option::None }
+        distance := edge2.dot(q) * inverse
+        when distance < (0.0 as f32) { return Option::None }
+        return Option::Some(distance)
+    }
+    pub fun intersect_aabb(self, box: Aabb) -> Option<f32> {
+        when self.direction.length_squared() < (0.00000001 as f32) { return Option::None }
+        x := slab(self.origin.x, self.direction.x, box.min.x, box.max.x)
+        y := slab(self.origin.y, self.direction.y, box.min.y, box.max.y)
+        z := slab(self.origin.z, self.direction.z, box.min.z, box.max.z)
+        when !x.valid || !y.valid || !z.valid { return Option::None }
+        near_xy := math::scalar_max(x.near, y.near)
+        far_xy := math::scalar_min(x.far, y.far)
+        near := math::scalar_max(near_xy, z.near)
+        far := math::scalar_min(far_xy, z.far)
+        when near > far || far < (0.0 as f32) { return Option::None }
+        return Option::Some(math::scalar_max(near, 0.0))
+    }
+}
+struct Slab { near: f32, far: f32, valid: bool }
+fun slab(origin: f32, direction: f32, min: f32, max: f32) -> Slab {
+    when min > max { return Slab { near: 0.0, far: 0.0, valid: false } }
+    when direction <= (0.0 as f32) && direction >= (0.0 as f32) {
+        return Slab { near: -1.0e30, far: 1.0e30, valid: origin >= min && origin <= max }
+    }
+    a := (min - origin) / direction
+    b := (max - origin) / direction
+    return Slab { near: math::scalar_min(a, b), far: math::scalar_max(a, b), valid: true }
+}
+

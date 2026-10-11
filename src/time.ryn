@@ -1,5 +1,7 @@
 // Frame timing on the monotonic clock. Values are seconds.
+use rynix::math
 use std::time
+use std::math as scalar
 
 pub struct Clock {
     started: f64,
@@ -41,4 +43,54 @@ extend Clock {
     pub fun elapsed(self) -> f64 => time::monotonic() - self.started
     // Frames per second, averaged over roughly half a second of ticks.
     pub fun fps(self) -> f32 => self.fps
+}
+
+// Accumulator for fixed-rate simulation. No wall clock is read: feed Clock::tick()
+// or recorded frame durations. Unprocessed whole steps are dropped at the limit.
+pub struct FixedStep {
+    interval: f64,
+    accumulator: f64,
+    limit: u32,
+    dropped: f64,
+}
+
+extend FixedStep {
+    // Invalid intervals use 1/60 second. A zero limit becomes one step per frame.
+    pub fun new(seconds: f32, max_steps: u32) -> FixedStep {
+        mut interval := seconds as f64
+        when !(interval > 0.0) || !math::is_finite(seconds) { interval = 1.0 / 60.0 }
+        mut limit := max_steps
+        when limit == 0 { limit = 1 }
+        return FixedStep { interval: interval, accumulator: 0.0, limit: limit, dropped: 0.0 }
+    }
+    pub fun delta(self) -> f32 => self.interval as f32
+    // Fraction of the next step, for interpolation between previous/current state.
+    pub fun alpha(self) -> f32 => (self.accumulator / self.interval) as f32
+    // Seconds discarded to prevent a long stall from causing unbounded catch-up.
+    pub fun dropped_seconds(self) -> f64 => self.dropped
+    pub fun reset(mut self) { self.accumulator = 0.0 self.dropped = 0.0 }
+
+    // Consume this frame's time and return the number of simulation steps to run.
+    // Nonpositive, NaN and infinite input do nothing and return zero.
+    pub fun advance(mut self, seconds: f32) -> u32 {
+        frame := seconds as f64
+        when !(frame > 0.0) || !math::is_finite(seconds) { return 0 }
+        mut accumulated := self.accumulator + frame
+        budget := self.interval * (self.limit as f64)
+        mut dropped: f64 = 0.0
+        when accumulated > budget {
+            excess := accumulated - budget
+            whole := scalar::floor(excess / self.interval)
+            dropped = whole * self.interval
+            accumulated -= dropped
+        }
+        mut steps: u32 = 0
+        while steps < self.limit && accumulated >= self.interval {
+            accumulated -= self.interval
+            steps += 1
+        }
+        self.accumulator = accumulated
+        self.dropped += dropped
+        return steps
+    }
 }

@@ -45,6 +45,19 @@ fun main() -> i32 {
 
     faded := math::Color::RED.with_alpha(10)
     when faded.a != (10 as u8) || faded.r != (230 as u8) || math::Color::BLANK.a != (0 as u8) { return 14 }
+    when math::Vec2::ZERO.try_normalized().is_some() || math::Vec3::ZERO.try_normalized().is_some() { return 15 }
+    flat_zero := math::Vec2::ZERO.normalized_or_zero()
+    space_zero := math::Vec3::ZERO.normalized_or_zero()
+    when !near(flat_zero.length(), 0.0) || !near(space_zero.length(), 0.0) { return 16 }
+    small := math::Vec3::new(0.1, 0.0, 0.0)
+    when !small.try_normalized().is_some() || !near(small.normalized_or_zero().x, 1.0) { return 17 }
+    // Homogeneous division and a nearby look target must preserve fractional values.
+    mut homogeneous := math::Mat4::identity()
+    homogeneous.c15 = 0.5
+    projected := homogeneous.transform_point(math::Vec3::ONE)
+    when !near3(projected, 2.0, 2.0, 2.0) { return 18 }
+    nearby := math::Mat4::look_at(math::Vec3::ZERO, math::Vec3::new(0.1, 0.0, 0.0), math::Vec3::UP)
+    when !near(nearby.c2, -1.0) || !near(nearby.c8, 1.0) { return 19 }
     echo "math checks passed"
     return 0
 }

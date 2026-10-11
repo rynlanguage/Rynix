@@ -1,14 +1,9 @@
-use rynix::math
-use rynix::core
-use rynix::graphics
-use rynix::window
-use rynix::input
-use rynix::audio
-use rynix::three_d
-use rynix::time
+use math
 
 fun main() {
     point := math::Vec3::new(1.0, 2.0, 3.0)
-    moved := point + math::Vec3::new(1.0, 0.0, -1.0)
-    echo moved
+    moved := point.add(math::Vec3::new(1.0, 0.0, -1.0))
+    echo moved.x
+    echo moved.y
+    echo moved.z
 }

@@ -1,0 +1,51 @@
+// Runs without a native window or renderer. Distinct exit codes identify regressions.
+use rynix::math
+use rynix::geometry
+fun near(a: f32, b: f32) -> bool => a - b < (0.0001 as f32) && b - a < (0.0001 as f32)
+fun vector(a: math::Vec3, b: math::Vec3) -> bool => near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z)
+fun distance(value: Option<f32>, expected: f32) -> bool => choose value { Option::Some(t) => near(t, expected), Option::None => false }
+fun main() -> i32 {
+    box := geometry::Aabb::new(math::Vec3::new(-1.0, -1.0, -1.0), math::Vec3::ONE)
+    invalid := geometry::Aabb::new(math::Vec3::ONE, math::Vec3::ZERO)
+    when !box.is_valid() || invalid.is_valid() || invalid.intersects(box) { return 1 }
+    when !box.contains(math::Vec3::ZERO) || !box.contains(math::Vec3::ONE) { return 2 }
+    when !vector(box.center(), math::Vec3::ZERO) || !vector(box.size(), math::Vec3::new(2.0, 2.0, 2.0)) { return 3 }
+    closest := box.closest_point(math::Vec3::new(3.0, 0.5, -4.0))
+    when !vector(closest, math::Vec3::new(1.0, 0.5, -1.0)) { return 4 }
+    moved := box.translated(math::Vec3::new(4.0, 0.0, 0.0))
+    merged := box.merged(moved)
+    when !near(merged.min.x, -1.0) || !near(merged.max.x, 5.0) { return 5 }
+    sphere := geometry::SphereCollider::new(math::Vec3::ZERO, 1.0)
+    tangent := geometry::SphereCollider::new(math::Vec3::new(2.0, 0.0, 0.0), 1.0)
+    outside := geometry::SphereCollider::new(math::Vec3::new(2.1, 0.0, 0.0), 1.0)
+    when !sphere.intersects_aabb(box) || !tangent.intersects_aabb(box) || outside.intersects_aabb(box) { return 6 }
+    when sphere.intersects_aabb(invalid) || geometry::SphereCollider::new(math::Vec3::ZERO, -1.0).intersects_aabb(box) { return 7 }
+    when !vector(sphere.bounds().min, box.min) || !vector(sphere.bounds().max, box.max) { return 8 }
+    ray := geometry::Ray::new(math::Vec3::new(0.0, 0.0, 5.0), math::Vec3::new(0.0, 0.0, -4.0))
+    when !distance(ray.intersect_aabb(box), 4.0) || !distance(ray.intersect_sphere(sphere), 4.0) { return 9 }
+    when !vector(ray.at(5.0), math::Vec3::ZERO) { return 10 }
+    inside := geometry::Ray::new(math::Vec3::ZERO, math::Vec3::UP)
+    zero := geometry::Ray::new(math::Vec3::ZERO, math::Vec3::ZERO)
+    away := geometry::Ray::new(math::Vec3::new(0.0, 0.0, 5.0), math::Vec3::UP)
+    when !distance(inside.intersect_sphere(sphere), 0.0) || !distance(inside.intersect_aabb(box), 0.0) { return 11 }
+    when zero.intersect_sphere(sphere).is_some() || zero.intersect_aabb(box).is_some() || away.intersect_sphere(sphere).is_some() { return 12 }
+    tangent_ray := geometry::Ray::new(math::Vec3::new(1.0, 0.0, 5.0), math::Vec3::new(0.0, 0.0, -1.0))
+    when !distance(tangent_ray.intersect_sphere(sphere), 5.0) { return 13 }
+    a := math::Vec3::new(-1.0, -1.0, 0.0)
+    b := math::Vec3::new(1.0, -1.0, 0.0)
+    c := math::Vec3::new(0.0, 1.0, 0.0)
+    when !distance(ray.intersect_triangle(a, b, c), 5.0) || !distance(ray.intersect_triangle(a, c, b), 5.0) { return 14 }
+    when ray.intersect_triangle(a, a, c).is_some() || away.intersect_triangle(a, b, c).is_some() { return 15 }
+    edge := geometry::Ray::new(math::Vec3::new(0.0, -1.0, 2.0), math::Vec3::new(0.0, 0.0, -1.0))
+    when !distance(edge.intersect_triangle(a, b, c), 2.0) { return 16 }
+    behind := geometry::Ray::new(math::Vec3::new(0.0, 0.0, -2.0), math::Vec3::new(0.0, 0.0, -1.0))
+    when behind.intersect_triangle(a, b, c).is_some() || behind.intersect_sphere(sphere).is_some() { return 17 }
+    when ray.intersect_aabb(invalid).is_some() || zero.intersect_triangle(a, b, c).is_some() { return 18 }
+    when !distance(ray.intersect_plane(math::Vec3::ZERO, math::Vec3::new(0.0, 0.0, 1.0)), 5.0) { return 19 }
+    // Small nonzero components must not be treated as parallel directions.
+    shallow := geometry::Ray::new(math::Vec3::new(2.0, 0.0, 0.0), math::Vec3::new(-0.001, 0.0, 1.0))
+    long_box := geometry::Aabb::new(math::Vec3::new(-1.0, -1.0, 0.0), math::Vec3::new(1.0, 1.0, 2000.0))
+    when !shallow.intersect_aabb(long_box).is_some() { return 20 }
+    echo "geometry checks passed"
+    return 0
+}

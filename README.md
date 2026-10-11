@@ -1,22 +1,48 @@
 # Rynix
 
-Rynix is the 3D/game/multimedia library for Ryn. Version 0.3.0 provides a small
-Windows/Vulkan foundation for interactive 3D programs: FPS camera and Raw Input,
+Rynix is the 3D/game/multimedia library for Ryn. Version 0.3.2 provides a small
+Linux/Windows Vulkan foundation for interactive 3D programs: FPS camera and input,
 indexed meshes, primitives, PNG textures, a glTF/GLB subset, lighting, and CPU
 ray/collision queries. Existing immediate 2D drawing and `draw_cube` remain.
 
+Version 0.3.2 adds native Linux support, portable cameras and picking,
+scene transforms, continuous character sweeps and fixed-step timing.
+See [CHANGELOG.md](CHANGELOG.md).
+
 The library code, asset readers, geometry generation, and platform/Vulkan
-interop are written in Ryn. Windows system libraries provide windowing and PNG
-decoding. No companion DLL or Rust build is required by a game using Rynix.
+interop are written in Ryn. Linux calls X11 and Vulkan directly, uses libpng for
+PNG decoding, and ALSA with a Ryn POSIX worker for audio. Windows retains Win32,
+WIC and waveOut. There is no SDL, companion native library or Rust build.
 The 2D shaders are pre-generated SPIR-V words in `src/vk_data.ryn`. The 3D mesh
 shaders are assembled in Ryn when a `Gpu` opens: `src/spirv.ryn` writes the SPIR-V
 module, and `src/shaders.ryn` describes the vertex and fragment stages with it. No
 GLSL or external compiler is involved.
 
-**Compiler requirement:** use the current Ryn source tree with the FFI/borrow
-fixes described in [README-VALIDATION.md](README-VALIDATION.md). An older
-installed compiler reporting 0.1.2 may lack them. The implementation was checked
-and run with the sibling `Ryn/target/release/ryn.exe` built from those sources.
+**Compiler compatibility:** this checkout is checked, release-built and run with
+the installed Ryn 0.1.7 on Linux, without changing the compiler. ABI records that
+need pointers/nested fields use owned C-layout storage; stack-array mesh setup,
+alias constructors and sample output avoid unsupported native compiler forms.
+See [README-VALIDATION.md](README-VALIDATION.md) for current evidence and limits.
+
+## Native platforms
+
+| Platform | Window/input | Rendering | PNG | Audio |
+| --- | --- | --- | --- | --- |
+| Linux x86-64/glibc | Direct X11 ABI, keyboard/button edges, pointer capture | System Vulkan loader and Xlib surface | libpng 1.6 | ALSA + a Ryn pthread worker |
+| Windows x86-64 | Existing Win32 and Raw Input | Existing Vulkan/Win32 surface | WIC | waveOut |
+
+Linux requires the system runtime libraries `libX11.so.6`, `libvulkan.so.1`,
+`libpng16.so.16`, `libasound.so.2` and glibc/POSIX threads. Graphics also needs a
+working Vulkan driver and an X display (`DISPLAY`). Wayland sessions use
+XWayland; a direct Wayland backend is not implemented. Missing display/device
+support yields an unready window/Gpu/Output; check the existing readiness methods.
+
+The same `Window::open` / `Gpu::open(window.native_handle())` application API is
+used on both platforms. Treat `native_handle()` as opaque; its representation is
+platform-specific. Linux window managers may override a requested window size:
+`width()`/`height()` report actual client dimensions, and drawing follows the
+actual Vulkan extent. Escape/explicit close and independent window lifetimes
+work without process-wide quit messages.
 
 ## Dependency
 
@@ -26,7 +52,7 @@ project's `ryn.yaml`; manual source copying is unnecessary:
 
 ```yaml
 dependencies:
-  rynix: "0.3.1"
+  rynix: "0.3.2"
 ```
 
 When developing against this checkout, use a path dependency:
@@ -175,10 +201,65 @@ return `Option<f32>` distance. An inside AABB hit returns zero. Parallel misses,
 hits behind the origin, invalid AABBs, and zero-direction rays are rejected.
 Both cameras expose `center_ray()` for interactions.
 
+CPU-only applications should import `rynix::geometry` directly. `Aabb`,
+`SphereCollider`, and `Ray` live there; `three_d` retains public aliases for
+existing applications. Geometry does not load a window or renderer module.
+Additional queries:
+
+| API | Behavior |
+| --- | --- |
+| `ray.intersect_sphere(sphere)` | Nearest nonnegative hit distance, zero from inside; tangent hits count. |
+| `ray.intersect_triangle(a, b, c)` | Double-sided triangle distance; edges count, degenerate/parallel/behind hits fail. |
+| `sphere.intersects_aabb(box)`, `sphere.bounds()` | Sphere/box overlap and an enclosing box. A negative radius yields invalid bounds. |
+| `box.center()`, `size()`, `closest_point(point)` | Box dimensions and clamped point; use valid boxes. |
+| `box.translated(offset)`, `merged(other)` | Translate bounds or enclose two valid boxes. |
+
+Both new ray queries return `Option<f32>` and need no mesh upload or GPU.
+
 `Aabb::new(min, max)` has `is_valid`, `contains(point)`, and `intersects(other)`.
 `SphereCollider::new(center, radius)` has `contains(point)` and `intersects(other)`.
 Touching boundaries count as intersections. These are CPU geometry queries,
 independent of Vulkan; they do not add a physics solver.
+
+## Portable camera picking and transforms
+
+`rynix::camera::Camera` contains the CPU camera implementation;
+`three_d::Camera` remains a public alias with its compatible constructor.
+`Camera` and `FpsCamera` provide `screen_ray(x, y, width, height)` and
+`world_to_screen(point, width, height)`, returning `Option` on invalid inputs.
+Coordinates start at the top-left; `(width/2, height/2)` is the center ray.
+Both methods derive aspect from the supplied extent and apply the Vulkan Y flip
+once. Screen rays may use coordinates outside the viewport for dragging tools.
+
+`world_to_screen` returns pixel X/Y and Vulkan depth (near = 0, far = 1).
+It rejects points at/behind the eye; in-front points outside clipping bounds are
+still projected. `Camera::is_visible` tests viewport and depth bounds.
+`Camera::is_valid` rejects nonfinite parameters and degenerate eye/target/up bases.
+
+```ryn
+// view := camera.camera(), after polling input:
+pick := view.screen_ray(window.mouse_x() as f32, window.mouse_y() as f32,
+    frame.width(), frame.height())
+target := three_d::SphereCollider::new(math::Vec3::ZERO, 1.0)
+hit := choose pick {
+    Option::Some(ray) => ray.intersect_sphere(target).is_some(),
+    Option::None => false,
+}
+echo hit
+```
+
+`rynix::transform::Transform3D::new(position, rotation, scale)` applies scale,
+then X/Y/Z rotations in radians, then translation. `identity`, `matrix`,
+`inverse_matrix`, `transform_point`, `transform_vector`, `transform_normal`, and
+`transform_aabb` provide CPU scene operations. Inversion supports negative and
+nonuniform scale; singular/nonfinite or unrepresentable inverses return `None`.
+Normals use inverse-transpose and normalization. Bounds enclose all eight
+transformed corners, including rotations and reflections. The renderer's
+existing draw signatures still accept position/scale/yaw.
+
+`Mat4` also provides `transform_vector` (w=0), `transform_vec4`, `transposed`, and
+`is_finite`. Use explicit vector `add/sub/mul/div` methods with the current native
+compiler; see quick_start for executable examples.
 
 ## Model subset
 
@@ -209,15 +290,47 @@ mouse_x/mouse_y, and is_focused. New relative input is `mouse_delta_x/y`,
 `capture_mouse() -> bool`, `release_mouse()`, and `mouse_captured() -> bool`.
 Read input after each poll. Auto-repeat is not a new press; a tap within a poll
 records both press and release. Unfocused windows report no held keys.
-WM_CLOSE/WM_DESTROY update `is_open()` immediately, without posting a thread-wide
-WM_QUIT that would kill a second window. Explicit close and Guard drop are safe
-after a native close.
+On Windows, WM_CLOSE/WM_DESTROY update `is_open()` immediately without posting a
+thread-wide WM_QUIT. Linux handles WM_DELETE_WINDOW and destroy/unmap/focus events
+when polling its per-window X connection. Capture hides/confines/recenters the
+pointer; this currently uses core X11 motion rather than XInput2 raw motion.
+Losing focus releases capture and held keys. Left/right Shift/Ctrl/Alt are
+aggregated correctly. Explicit close and Guard drop are safe after native close.
 
 Math includes Vec2/3/4 arithmetic, dot/length, Vec3 cross/normalization,
 try_normalized, ZERO/ONE/UP, from_angles (radians), Color RGB/RGBA and named
 colors, column-major Mat4 translation/scale/rotations/perspective/look_at/mul/
 transform_point, pi/radians/degrees/lerp, and scalar_min/scalar_max/clamp_value.
 `time::Clock` has start/tick/delta/elapsed/fps; tick caps long stalls at 0.25 s.
+`Vec2` has ZERO/ONE and `try_normalized`; Vec2/Vec3 `normalized_or_zero` return
+zero for a zero-length vector, avoiding division by zero. `math::is_finite`
+rejects NaN and infinities.
+
+`time::FixedStep::new(seconds, max_steps)` separates simulation from rendering.
+`advance(frame_seconds)` returns how many updates to run using `delta()` as the
+constant dt. `alpha()` is the fractional remainder for render interpolation.
+When the update limit is reached, whole excess steps are discarded and counted
+in `dropped_seconds()`, retaining the fraction. `reset()` clears both counters.
+An invalid interval defaults to 1/60 second, a zero limit becomes one, and
+nonpositive/NaN/infinite frame durations are ignored. Keep the configured interval
+and catch-up limit within a practical range.
+
+```ryn
+mut simulation := time::FixedStep::new(1.0 / 120.0, 16)
+// Inside the frame loop, after reading input:
+steps := simulation.advance(clock.tick())
+mut i: u32 = 0
+while i < steps {
+    body.step(solids.as_slice(), simulation.delta())
+    i += 1
+}
+// Render here; previous_position.lerp(body.position, simulation.alpha())
+// can interpolate between states if previous_position is saved before each step.
+```
+
+The character integrator is semi-implicit Euler, so equal simulation steps
+matter for reproducible gravity. FixedStep does not change Clock's stall cap;
+its discarded counter describes only the time supplied to `advance`.
 
 ## Gameplay helpers
 
@@ -225,13 +338,21 @@ These modules are pure Ryn. They are CPU-side and need no Vulkan device, except
 where a Gpu method is named.
 
 **Character and collision** (`rynix::physics`). `CharacterController::new(feet,
-size)` describes a box by its bottom-centre position and full extent. `step(&solids,
-dt)` applies gravity (`gravity`, default 20 units/s²), then moves the box one axis at
-a time against `three_d::Aabb` solids, with sub-steps of at most 0.1 units. Surfaces
-that are only touched do not block. `grounded` is true after landing; `jump()` starts
-a jump of `jump_speed` (default 7) only while grounded. Solids are a slice, so
-`solids.as_slice()` on a `Vec<Aabb>` is the usual call. Collision is axis-aligned
-boxes only, with no slopes, steps, or rotation.
+size)` describes a box by its bottom-centre position and full positive extent.
+`step(&solids, dt)` applies gravity (`gravity`, default 20 units/s²), then sweeps
+X, Z and Y against the nearest faces of `geometry::Aabb` solids. This checks the
+entire travel rather than discrete positions, so even a very fast, small body
+cannot jump over a thin wall along an axis. Cost is linear in the number of solids, independent of speed. Tangential movement along a touched face is allowed.
+`grounded` is true after landing, including zero-gravity rest; moving off a ledge
+clears it. `jump()` starts a jump of `jump_speed` (default 7) only while grounded.
+Invalid solids and invalid/nonpositive dt or nonpositive size are ignored.
+
+Solids are a slice: use `solids.as_slice()` on a `Vec<geometry::Aabb>`.
+Existing `Vec<three_d::Aabb>` also works because the type is an alias. Spawn
+outside solids; existing penetration is not pushed out. Position, velocity,
+gravity and size should be finite. Collision remains axis-aligned, with no
+slopes, steps, rotation or general multi-body solver. Use FixedStep for a stable
+simulation cadence.
 
 **Procedural helpers** (`rynix::procgen`). `Random::new(seed)` is a xorshift32
 generator with `next_u32`, `next_unit` (`[0, 1)`), `range`, and `range_i32`.
@@ -245,12 +366,16 @@ box. `frame.draw_text(x, y, label, scale, color)` draws with filled rectangles, 
 needs no texture. `text::width(label, scale)` gives the pixel width. Text is drawn
 after the 3D scene for HUD use; each lit row run is one 2D draw.
 
-**Audio** (`rynix::audio`). The Windows waveOut API, through winmm, plays 16-bit mono
-PCM at 44100 Hz. `Sound::tone(frequency, seconds, volume)` and `Sound::silence(seconds)`
+**Audio** (`rynix::audio`). Windows uses waveOut/winmm, and Linux uses ALSA.
+Both play 16-bit mono PCM at 44100 Hz. `Sound::tone(frequency, seconds, volume)` and `Sound::silence(seconds)`
 generate samples in Ryn. `Output::open()` gives a device; `is_ready()` reports whether
 it opened. `play(&sound)` stops any sound already playing and returns whether the new
 one started. `is_playing()` and `wait()` track completion. Without a device, `open`
-returns an output that reports not ready and does nothing.
+returns an output that reports not ready and does nothing. Linux feeds playback
+in a native Ryn worker, so long sounds do not require status polling to finish.
+A mutex protects device/buffer state; stop/replacement and destruction join/stop
+work before freeing samples or unloading libraries. Public Output operations are
+intended for the application's audio/game thread.
 
 **Fog and point light** (`three_d::Fog`, `three_d::PointLight`, `gpu.set_fog`,
 `gpu.set_point_light`). Both are evaluated per pixel in the mesh fragment shader.
@@ -259,33 +384,46 @@ Fog is linear in distance from the eye: `Fog::linear(color, start, end)`, and
 `colour * intensity * falloff * max(dot(normal, to_light), 0)`; `intensity 0` turns it
 off. The mesh push block is 224 bytes, so `Gpu::open` requires a device whose
 `maxPushConstantsSize` is at least 224 (256 is common). If it is smaller, the Gpu is
-not ready. 2D drawing is unaffected.
+not ready. The shared Gpu initialization also requires this limit for 2D use.
 
 ## Examples and verification
 
-Run from this repository's root so sample asset paths resolve:
+Run from the Rynix root so fixture paths resolve:
 
-```powershell
-ryn check examples/fps_3d
-ryn build examples/fps_3d --release
+```sh
+python3 tools/test.py                 # check/build all examples, run CPU checks
+python3 tools/test.py --native        # also open native windows/Gpu/audio devices
+python3 tools/test.py --compiler /path/to/ryn --native
 ryn run examples/fps_3d
-./tools/test.ps1 -Native
+ryn run examples/game_features
 ```
+
+On Linux/Windows the runner checks/builds every example and runs ten CPU programs:
+math_check, physics_check, geometry_check, time_check, projection_check,
+transform_check, quick_start, camera_check, cpu_3d and features_check.
+With `--native`, Linux runs window_smoke, graphics_smoke, linux_native_smoke and
+audio_smoke; Windows runs window_smoke, graphics_smoke, native_3d_smoke and
+audio_smoke. Interactive examples are built but not run unattended. Individual
+commands have a 120-second timeout and stop on failure.
+The PowerShell equivalent on Windows is `./tools/test.ps1 -Native`.
 
 `fps_3d` is a courtyard with stairs, walls, columns, colored primitives,
 textured GLB crates, and a ray-based crosshair highlight. It uses the controls
 in the minimal example. The original quick_start/window/math_check/window_smoke/
 graphics_smoke examples remain. New camera_check and cpu_3d are GPU-free;
-native_3d_smoke validates resources, input edges, resize/minimize/restore, and
-closing. input_smoke is an interactive Raw Input/focus regression. physics_check and
-features_check are GPU-free checks of the gameplay helpers. audio_smoke plays two
-short tones through the default wave device. game_features is an interactive demo
-of procedural terrain, a character with gravity and jumping, fog, a point light,
+native_3d_smoke validates Windows resources, input edges, resize/minimize/restore,
+and closing. linux_native_smoke validates native Linux uploads/draws, actual
+rendered clear/rectangle pixels, keyboard repeat/tap/modifier transitions, extent
+changes and independent window close. input_smoke is an interactive Windows
+Raw Input/focus regression. physics_check and
+features_check are GPU-free checks of the gameplay helpers. audio_smoke tests tones, completion without polling, stop and replacement through
+the default audio device. game_features is an interactive demo
+of procedural terrain, a character with gravity and jumping at a fixed 120 Hz, fog, a point light,
 text, and audio; the unattended test script does not run it.
 
-See [README-VALIDATION.md](README-VALIDATION.md) for architecture, compiler fixes,
-test commands, and the separate compile/CPU/native/image evidence gates.
-The backend currently supports Windows/Vulkan, and audio uses Windows winmm.
+See [README-VALIDATION.md](README-VALIDATION.md) for architecture, library-side
+compatibility fixes, test commands and separate compile/CPU/native/pixel evidence.
+Linux/X11 and Windows share the Vulkan backend.
 
 ## License
 

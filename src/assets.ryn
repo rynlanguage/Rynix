@@ -70,14 +70,26 @@ extend Mesh {
     }
     pub fun index(self, index: u32) -> u32 { when !self.is_ready() || index >= self.data.index_count { return 0 } pointer := index_pointer(self.data, index) return *pointer }
     pub fun plane() -> Mesh {
-        vertices := [
-            Vertex::new(math::Vec3::new(-0.5, 0.0, -0.5), math::Vec3::UP, math::Vec2::new(0.0, 0.0)),
-            Vertex::new(math::Vec3::new(-0.5, 0.0, 0.5), math::Vec3::UP, math::Vec2::new(0.0, 1.0)),
-            Vertex::new(math::Vec3::new(0.5, 0.0, 0.5), math::Vec3::UP, math::Vec2::new(1.0, 1.0)),
-            Vertex::new(math::Vec3::new(0.5, 0.0, -0.5), math::Vec3::UP, math::Vec2::new(1.0, 0.0)),
-        ]
-        indices: [u32; 6] = [0, 1, 2, 0, 2, 3]
-        return Mesh::new(vertices, indices)
+        data := make_mesh(4, 6)
+        when pointer_is_null(data as *u8) { return own_mesh(data) }
+        mut corner: u32 = 0
+        while corner < 4 {
+            mut x: f32 = -0.5
+            mut z: f32 = -0.5
+            mut u: f32 = 0.0
+            mut v: f32 = 0.0
+            when corner == 1 || corner == 2 { z = 0.5 v = 1.0 }
+            when corner == 2 || corner == 3 { x = 0.5 u = 1.0 }
+            position := math::Vec3::new(x, 0.0, z)
+            uv := math::Vec2::new(u, v)
+            out := vertex_pointer(data, corner)
+            *out = Vertex::new(position, math::Vec3::UP, uv)
+            corner += 1
+        }
+        pattern: [u32; 6] = [0, 1, 2, 0, 2, 3]
+        mut i: u64 = 0
+        while i < 6 { out := index_pointer(data, i as u32) *out = pattern[i] i += 1 }
+        return own_mesh(data)
     }
     pub fun cube() -> Mesh {
         data := make_mesh(24, 36)

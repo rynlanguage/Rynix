@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.2 - 2026-10-11
+
+- Native Linux backend written in Ryn with direct X11/Vulkan system calls.
+  No SDL or companion native library. Per-window displays, UTF-8 titles,
+  focus/close handling, keyboard/button edges, modifier aggregation and
+  recentered pointer capture. Actual client/Vulkan extents respect window managers.
+- Linux memory/file I/O through libc, PNG through libpng, and asynchronous
+  ALSA playback through a Ryn POSIX worker with mutex and joined destruction.
+- Ryn 0.1.7 compatibility entirely inside Rynix: owned C-layout ABI records,
+  direct plane generation, explicit alias constructors, flat lighting/push
+  records and compatible sample arithmetic/output. Ryn compiler stays unchanged.
+- Portable `camera::Camera`, with compatible `three_d::Camera` alias,
+  `is_valid`, `screen_ray`, `world_to_screen`, `is_visible`, and FPS forwards.
+- `transform::Transform3D`: TRS matrices, fallible inverse, inverse-transpose
+  normals and rotated/reflected AABBs; additional Mat4 vector/Vec4/transpose/finite APIs.
+- `projection_check`, `transform_check`, `linux_native_smoke`; Linux native
+  regression coverage includes actual rendered pixels and background audio feeding.
+
+- `geometry`: platform-independent AABB, sphere and ray queries. Existing
+  `three_d::Aabb`, `SphereCollider` and `Ray` remain aliases of the same types.
+  New ray/sphere and double-sided ray/triangle hits; sphere/AABB overlap;
+  bounds, closest-point, translation and box-merge helpers.
+- `physics`: continuous per-axis sweeps replace distance-based sub-stepping.
+  Very fast, small bodies cannot tunnel through thin solids; nearest-face
+  resolution is independent of solid order. Exact end-of-move contacts stop
+  velocity. Grounding works with zero gravity and clears when leaving a ledge.
+  Invalid time/size and invalid solids are ignored. Initial penetration is
+  not resolved; characters must spawn outside solids.
+- `time::FixedStep`: configurable interval and catch-up limit, interpolation
+  fraction, discarded-time counter and reset. Rejects invalid frame durations.
+- Math: Vec2 zero/one constants and fallible normalization, Vec2/Vec3
+  `normalized_or_zero`, and `is_finite`. Bind intermediate length/distance
+  results to avoid native compiler nested-call conversion problems. Homogeneous
+  division and nearby camera targets retain fractional values. Ray slabs
+  use ordered comparisons to preserve small nonzero direction components.
+- `game_features` now simulates at 120 Hz and normalizes diagonal walking.
+- Portable CPU regression runner `tools/test.py`, new `geometry_check` and
+  `time_check`, and expanded math/physics regressions. The PowerShell runner
+  defaults to the installed `ryn` instead of an obsolete Rust build path.
+
 ## 0.3.1 - 2026-10-08
 
 - `physics`: `CharacterController` with gravity, jumping, grounded state, and

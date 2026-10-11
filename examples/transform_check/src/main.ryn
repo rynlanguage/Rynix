@@ -1,0 +1,42 @@
+use rynix::math
+use rynix::geometry
+use rynix::transform
+fun near(a: f32, b: f32) -> bool => a - b < (0.0002 as f32) && b - a < (0.0002 as f32)
+fun vector(a: math::Vec3, b: math::Vec3) -> bool => near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z)
+fun roundtrip(value: transform::Transform3D, point: math::Vec3) -> bool {
+    world := value.transform_point(point)
+    inverse := value.inverse_matrix()
+    return choose inverse { Option::Some(matrix) => vector(matrix.transform_point(world), point), Option::None => false }
+}
+fun normal_check(value: transform::Transform3D) -> bool {
+    tangent := value.transform_vector(math::Vec3::new(1.0, -1.0, 0.0))
+    normal := value.transform_normal(math::Vec3::new(1.0, 1.0, 0.0))
+    return choose normal { Option::Some(n) => near(tangent.dot(n), 0.0) && near(n.length(), 1.0), Option::None => false }
+}
+fun main() -> i32 {
+    identity := transform::Transform3D::identity()
+    when !vector(identity.transform_point(math::Vec3::ONE), math::Vec3::ONE) { return 1 }
+    quarter := math::pi() / (2.0 as f32)
+    value := transform::Transform3D::new(math::Vec3::new(3.0, 4.0, 5.0), math::Vec3::new(0.0, quarter, 0.0), math::Vec3::new(2.0, 3.0, 4.0))
+    when !vector(value.transform_point(math::Vec3::new(1.0, 0.0, 0.0)), math::Vec3::new(3.0, 4.0, 3.0)) { return 2 }
+    when !vector(value.transform_vector(math::Vec3::new(1.0, 0.0, 0.0)), math::Vec3::new(0.0, 0.0, -2.0)) { return 3 }
+    when !roundtrip(value, math::Vec3::new(1.0, -2.0, 3.0)) || !normal_check(value) { return 4 }
+    reflected := transform::Transform3D::new(math::Vec3::new(-4.0, 2.0, 8.0), math::Vec3::new(0.3, -0.7, 0.8), math::Vec3::new(-2.0, 0.5, 3.0))
+    when !roundtrip(reflected, math::Vec3::new(-1.0, 4.0, 2.0)) || !normal_check(reflected) { return 5 }
+    box := geometry::Aabb::new(math::Vec3::new(-1.0, -1.0, -1.0), math::Vec3::ONE)
+    bounds := value.transform_aabb(box)
+    correct := choose bounds { Option::Some(b) => vector(b.min, math::Vec3::new(-1.0, 1.0, 3.0)) && vector(b.max, math::Vec3::new(7.0, 7.0, 7.0)), Option::None => false }
+    when !correct { return 6 }
+    mut singular := identity singular.scale = math::Vec3::new(1.0, 0.0, 1.0)
+    when singular.inverse_matrix().is_some() || singular.transform_normal(math::Vec3::UP).is_some() { return 7 }
+    when identity.transform_normal(math::Vec3::ZERO).is_some() { return 8 }
+    invalid := geometry::Aabb::new(math::Vec3::ONE, math::Vec3::ZERO)
+    when value.transform_aabb(invalid).is_some() { return 9 }
+    zero: f32 = 0.0
+    singular.position = math::Vec3::new(zero / zero, 0.0, 0.0)
+    when singular.is_finite() || singular.transform_aabb(box).is_some() { return 10 }
+    huge := transform::Transform3D::new(math::Vec3::new(1.0e38, 0.0, 0.0), math::Vec3::ZERO, math::Vec3::new(1.0e-10, 1.0, 1.0))
+    when huge.inverse_matrix().is_some() { return 11 }
+    echo "transform checks passed"
+    return 0
+}

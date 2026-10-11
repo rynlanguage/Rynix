@@ -3,7 +3,7 @@ use rynix::math
 fun main() {
     position := math::Vec3::new(1.0, 2.0, 3.0)
     offset := math::Vec3::new(0.5, 0.0, -1.0)
-    moved := position + offset
+    moved := position.add(offset)
     up := math::Vec3::new(0.0, 1.0, 0.0)
     right := math::Vec3::new(1.0, 0.0, 0.0)
     direction := up.cross(right)
@@ -11,19 +11,22 @@ fun main() {
     zero := math::Vec3::new(0.0, 0.0, 0.0)
     zero_normalized := zero.try_normalized()
     uv_origin := math::Vec2::new(0.25, 0.75)
-    uv := uv_origin * 2.0
+    uv := uv_origin.mul(2.0)
     homogeneous_position := math::Vec4::new(moved.x, moved.y, moved.z, 1.0)
     homogeneous_offset := math::Vec4::new(0.0, 0.0, 0.0, 1.0)
-    homogeneous := homogeneous_position + homogeneous_offset
+    homogeneous := homogeneous_position.add(homogeneous_offset)
     tint := math::Color::rgb(80, 160, 240)
 
-    echo moved
-    echo direction
-    echo normalized
+    echo "Moved position:"
+    echo moved.x echo moved.y echo moved.z
+    echo "Cross product:"
+    echo direction.x echo direction.y echo direction.z
+    echo "Normalized position:"
+    echo normalized.x echo normalized.y echo normalized.z
     echo zero_normalized.is_none()
-    echo uv
-    echo homogeneous
-    echo math::Color::BLACK
-    echo tint
+    echo uv.x echo uv.y
+    echo homogeneous.x echo homogeneous.y echo homogeneous.z echo homogeneous.w
+    echo math::Color::BLACK.r
+    echo tint.r echo tint.g echo tint.b
     echo moved.length()
 }

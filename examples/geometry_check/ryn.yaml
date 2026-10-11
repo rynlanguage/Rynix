@@ -1,0 +1,8 @@
+name: rynix-geometry-check
+version: 0.3.1
+owner: rynix
+dependencies:
+  rynix:
+    path: ../..
+build:
+  optimize: speed

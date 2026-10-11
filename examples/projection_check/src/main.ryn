@@ -1,0 +1,45 @@
+// Platform-free camera picking/projection regression.
+use rynix::camera
+use rynix::math
+use rynix::geometry
+fun near(a: f32, b: f32) -> bool => a - b < (0.0001 as f32) && b - a < (0.0001 as f32)
+fun vector(a: math::Vec3, b: math::Vec3) -> bool => near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z)
+fun projected(value: Option<math::Vec3>, x: f32, y: f32) -> bool => choose value { Option::Some(p) => near(p.x, x) && near(p.y, y), Option::None => false }
+fun points_at(value: Option<geometry::Ray>, point: math::Vec3) -> bool => choose value { Option::Some(ray) => aligned(ray, point), Option::None => false }
+fun aligned(ray: geometry::Ray, point: math::Vec3) -> bool {
+    offset := point.sub(ray.origin)
+    expected := offset.normalized()
+    return vector(ray.direction, expected)
+}
+fun main() -> i32 {
+    mut view := camera::Camera::new(math::Vec3::ZERO, math::Vec3::new(0.0, 0.0, -1.0), math::Vec3::UP, 90.0)
+    view.near_plane = 1.0 view.far_plane = 10.0
+    when !view.is_valid() { return 1 }
+    when !points_at(view.screen_ray(100.0, 50.0, 200, 100), math::Vec3::new(0.0, 0.0, -1.0)) { return 2 }
+    when !points_at(view.screen_ray(200.0, 0.0, 200, 100), math::Vec3::new(2.0, 1.0, -1.0)) { return 3 }
+    when !projected(view.world_to_screen(math::Vec3::new(2.0, 1.0, -1.0), 200, 100), 200.0, 0.0) { return 4 }
+    when !projected(view.world_to_screen(math::Vec3::new(-2.0, -1.0, -1.0), 200, 100), 0.0, 100.0) { return 5 }
+    when !view.is_visible(math::Vec3::new(0.0, 0.0, -2.0), 200, 100) { return 6 }
+    when view.is_visible(math::Vec3::new(20.0, 0.0, -2.0), 200, 100) || view.is_visible(math::Vec3::new(0.0, 0.0, -11.0), 200, 100) { return 7 }
+    when view.world_to_screen(math::Vec3::new(0.0, 0.0, 1.0), 200, 100).is_some() || view.world_to_screen(math::Vec3::ZERO, 200, 100).is_some() { return 8 }
+    when view.screen_ray(0.0, 0.0, 0, 100).is_some() || view.world_to_screen(math::Vec3::ONE, 100, 0).is_some() { return 9 }
+    // Rotate and translate the camera, then project -> pick the same world point.
+    view.eye = math::Vec3::new(3.0, 2.0, 1.0)
+    view.target = math::Vec3::new(4.0, 2.0, 1.0)
+    point := math::Vec3::new(7.0, 3.0, -1.0)
+    screen := view.world_to_screen(point, 320, 200)
+    matched := choose screen { Option::Some(p) => points_at(view.screen_ray(p.x, p.y, 320, 200), point), Option::None => false }
+    when !matched { return 10 }
+    zero: f32 = 0.0
+    nan := zero / zero
+    when view.screen_ray(nan, 0.0, 100, 100).is_some() { return 11 }
+    view.target = view.eye
+    when view.is_valid() || view.screen_ray(50.0, 50.0, 100, 100).is_some() { return 12 }
+    view.target = view.eye.add(math::Vec3::UP)
+    when view.is_valid() { return 13 }
+    view.target = math::Vec3::new(4.0, 2.0, 1.0)
+    view.fov_degrees = nan
+    when view.is_valid() || view.world_to_screen(point, 320, 200).is_some() { return 14 }
+    echo "projection and picking checks passed"
+    return 0
+}

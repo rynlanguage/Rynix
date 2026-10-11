@@ -1,41 +1,8 @@
 // A camera describes where a 3D frame is viewed from. Meshes stay in the graphics module.
 use rynix::math
 use rynix::window
-
-pub struct Camera {
-    pub eye: math::Vec3,
-    pub target: math::Vec3,
-    pub up: math::Vec3,
-    pub fov_degrees: f32,
-    pub aspect: f32,
-    pub near_plane: f32,
-    pub far_plane: f32,
-}
-
-extend Camera {
-    pub fun new(eye: math::Vec3, target: math::Vec3, up: math::Vec3, fov_degrees: f32) -> Camera {
-        return Camera { eye: eye, target: target, up: up, fov_degrees: fov_degrees, aspect: 1.7777778, near_plane: 0.1, far_plane: 1000.0 }
-    }
-
-    pub fun move_by(mut self, delta: math::Vec3) {
-        self.eye = self.eye.add(delta)
-        self.target = self.target.add(delta)
-    }
-
-    pub fun look_toward(mut self, forward: math::Vec3) {
-        self.target = self.eye.add(forward)
-    }
-
-    pub fun view_matrix(self) -> math::Mat4 => math::Mat4::look_at(self.eye, self.target, self.up)
-    pub fun projection_matrix(self) -> math::Mat4 => math::Mat4::perspective(self.fov_degrees, self.aspect, self.near_plane, self.far_plane)
-    pub fun view_projection_matrix(self) -> math::Mat4 => self.projection_matrix().mul(self.view_matrix())
-    pub fun view_projection_for(self, width: u32, height: u32) -> math::Mat4 {
-        when width == 0 || height == 0 { return math::Mat4::identity() }
-        aspect := (width as f32) / (height as f32)
-        return math::Mat4::perspective(self.fov_degrees, aspect, self.near_plane, self.far_plane).mul(self.view_matrix())
-    }
-    pub fun center_ray(self) -> Ray => Ray::new(self.eye, self.target.sub(self.eye))
-}
+use rynix::geometry
+use rynix::camera as camera_math
 
 pub struct FpsCamera {
     eye: math::Vec3,
@@ -98,7 +65,16 @@ extend FpsCamera {
         result.far_plane = self.far_plane
         return result
     }
-    pub fun center_ray(self) -> Ray => Ray::new(self.eye, self.forward())
+    pub fun center_ray(self) -> geometry::Ray { forward := self.forward() return geometry::Ray::new(self.eye, forward) }
+    pub fun screen_ray(self, x: f32, y: f32, width: u32, height: u32) -> Option<geometry::Ray> {
+        view := self.camera()
+        return view.screen_ray(x, y, width, height)
+    }
+    pub fun world_to_screen(self, point: math::Vec3, width: u32, height: u32) -> Option<math::Vec3> {
+        view := self.camera()
+        return view.world_to_screen(point, width, height)
+    }
+
 }
 
 pub struct DirectionalLight { pub direction: math::Vec3, pub color: math::Color, pub intensity: f32 }
@@ -110,60 +86,28 @@ extend AmbientLight {
     pub fun new(color: math::Color, intensity: f32) -> AmbientLight => AmbientLight { color: color, intensity: intensity }
 }
 
-pub struct Aabb { pub min: math::Vec3, pub max: math::Vec3 }
+// Compatibility names; geometry is also usable without importing the Win32 camera input.
+namespace three_d;
+pub type Camera = camera_math::Camera
+pub type Aabb = geometry::Aabb
+pub type SphereCollider = geometry::SphereCollider
+pub type Ray = geometry::Ray
+namespace;
+// Forward static constructors explicitly for native compilers that do not yet
+// resolve associated functions through type aliases.
+extend Camera {
+    pub fun new(eye: math::Vec3, target: math::Vec3, up: math::Vec3, fov_degrees: f32) -> camera_math::Camera => camera_math::Camera::new(eye, target, up, fov_degrees)
+}
 extend Aabb {
-    pub fun new(min: math::Vec3, max: math::Vec3) -> Aabb => Aabb { min: min, max: max }
-    pub fun is_valid(self) -> bool => self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z
-    pub fun contains(self, point: math::Vec3) -> bool => self.is_valid() && point.x >= self.min.x && point.x <= self.max.x && point.y >= self.min.y && point.y <= self.max.y && point.z >= self.min.z && point.z <= self.max.z
-    pub fun intersects(self, other: Aabb) -> bool => self.is_valid() && other.is_valid() && self.min.x <= other.max.x && self.max.x >= other.min.x && self.min.y <= other.max.y && self.max.y >= other.min.y && self.min.z <= other.max.z && self.max.z >= other.min.z
+    pub fun new(min: math::Vec3, max: math::Vec3) -> geometry::Aabb => geometry::Aabb::new(min, max)
 }
-pub struct SphereCollider { pub center: math::Vec3, pub radius: f32 }
 extend SphereCollider {
-    pub fun new(center: math::Vec3, radius: f32) -> SphereCollider => SphereCollider { center: center, radius: radius }
-    pub fun contains(self, point: math::Vec3) -> bool => self.radius >= (0.0 as f32) && self.center.sub(point).length_squared() <= self.radius * self.radius
-    pub fun intersects(self, other: SphereCollider) -> bool {
-        when self.radius < (0.0 as f32) || other.radius < (0.0 as f32) { return false }
-        radius := self.radius + other.radius
-        return self.center.sub(other.center).length_squared() <= radius * radius
-    }
+    pub fun new(center: math::Vec3, radius: f32) -> geometry::SphereCollider => geometry::SphereCollider::new(center, radius)
 }
-pub struct Ray { pub origin: math::Vec3, pub direction: math::Vec3 }
 extend Ray {
-    pub fun new(origin: math::Vec3, direction: math::Vec3) -> Ray {
-        mut unit := math::Vec3::ZERO
-        when direction.length_squared() > (0.00000001 as f32) { unit = direction.normalized() }
-        return Ray { origin: origin, direction: unit }
-    }
-    pub fun at(self, distance: f32) -> math::Vec3 => self.origin.add(self.direction.mul(distance))
-    pub fun intersect_plane(self, point: math::Vec3, normal: math::Vec3) -> Option<f32> {
-        denominator := self.direction.dot(normal)
-        when denominator > (-0.000001 as f32) && denominator < (0.000001 as f32) { return Option::None }
-        distance := point.sub(self.origin).dot(normal) / denominator
-        when distance < (0.0 as f32) { return Option::None }
-        return Option::Some(distance)
-    }
-    pub fun intersect_aabb(self, box: Aabb) -> Option<f32> {
-        when self.direction.length_squared() < (0.00000001 as f32) { return Option::None }
-        x := slab(self.origin.x, self.direction.x, box.min.x, box.max.x)
-        y := slab(self.origin.y, self.direction.y, box.min.y, box.max.y)
-        z := slab(self.origin.z, self.direction.z, box.min.z, box.max.z)
-        when !x.valid || !y.valid || !z.valid { return Option::None }
-        near := math::scalar_max(math::scalar_max(x.near, y.near), z.near)
-        far := math::scalar_min(math::scalar_min(x.far, y.far), z.far)
-        when near > far || far < (0.0 as f32) { return Option::None }
-        return Option::Some(math::scalar_max(near, 0.0))
-    }
+    pub fun new(origin: math::Vec3, direction: math::Vec3) -> geometry::Ray => geometry::Ray::new(origin, direction)
 }
-struct Slab { near: f32, far: f32, valid: bool }
-fun slab(origin: f32, direction: f32, min: f32, max: f32) -> Slab {
-    when min > max { return Slab { near: 0.0, far: 0.0, valid: false } }
-    when direction == (0.0 as f32) {
-        return Slab { near: -1.0e30, far: 1.0e30, valid: origin >= min && origin <= max }
-    }
-    a := (min - origin) / direction
-    b := (max - origin) / direction
-    return Slab { near: math::scalar_min(a, b), far: math::scalar_max(a, b), valid: true }
-}
+
 
 // Linear distance fog for 3D draws. Pixels blend toward the fog colour by their distance from the eye.
 pub struct Fog { pub enabled: bool, pub color: math::Color, pub start: f32, pub end: f32 }

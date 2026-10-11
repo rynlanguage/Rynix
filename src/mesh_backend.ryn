@@ -28,7 +28,8 @@ pub struct Context {
     pub sun_x: f32, pub sun_y: f32, pub sun_z: f32, pub sun_intensity: f32, pub sun_color: u32,
     pub ambient_r: f32, pub ambient_g: f32, pub ambient_b: f32, pub ambient_intensity: f32,
     // CPU-side fog and point light. Applied to each object's colour before it is sent to the shader.
-    pub fog: three_d::Fog, pub point_light: three_d::PointLight,
+    pub fog_r: f32, pub fog_g: f32, pub fog_b: f32, pub fog_start: f32, pub fog_end: f32, pub fog_enabled: bool,
+    pub point_x: f32, pub point_y: f32, pub point_z: f32, pub point_radius: f32, pub point_r: f32, pub point_g: f32, pub point_b: f32, pub point_intensity: f32,
 }
 pub fun name(text: str) -> vk_data::VkText {
     value := String(text)
@@ -66,22 +67,36 @@ fun memory_type(context: *Context, bits: u32, flags: u32) -> u32 {
 fun allocate_memory(context: *Context, requirements: Requirements, flags: u32) -> *u8 {
     selected := memory_type(context, requirements.bits, flags)
     when selected == 4294967295 { return 0 as *u8 }
-    mut info := Allocation { kind: 5, next: 0 as *u8, size: requirements.size, memory_type: selected }
+    info_storage := memory::AbiStorage::new(sizeof(Allocation))
+    info := info_storage.pointer as *Allocation
+    info.kind = 5
+    info.next = 0 as *u8
+    info.size = requirements.size
+    info.memory_type = selected
     call: MbAllocateFn = proc(context, "vkAllocateMemory") as MbAllocateFn
     mut out := 0 as *u8
-    when call(context.device, &raw mut info, 0 as *u8, &raw mut out) != 0 { return 0 as *u8 }
+    when call(context.device, info, 0 as *u8, &raw mut out) != 0 { return 0 as *u8 }
     return out
 }
 pub fun buffer(context: *Context, bytes: *u8, length: u64, usage: u32) -> Buffer {
     mut out := Buffer { handle: 0 as *u8, allocation: 0 as *u8 }
-    mut info := BufferInfo { kind: 12, next: 0 as *u8, flags: 0, size: length, usage: usage, sharing: 0, count: 0, families: 0 as *u8 }
+    info_storage := memory::AbiStorage::new(sizeof(BufferInfo))
+    info := info_storage.pointer as *BufferInfo
+    info.kind = 12
+    info.next = 0 as *u8
+    info.flags = 0
+    info.size = length
+    info.usage = usage
+    info.sharing = 0
+    info.count = 0
+    info.families = 0 as *u8
     create: MbCreateBufferFn = proc(context, "vkCreateBuffer") as MbCreateBufferFn
     requirements_fn: MbRequirementsFn = proc(context, "vkGetBufferMemoryRequirements") as MbRequirementsFn
     bind: MbBindFn = proc(context, "vkBindBufferMemory") as MbBindFn
     map: MbMapFn = proc(context, "vkMapMemory") as MbMapFn
     unmap: MbUnmapFn = proc(context, "vkUnmapMemory") as MbUnmapFn
     mut handle := 0 as *u8
-    when create(context.device, &raw mut info, 0 as *u8, &raw mut handle) != 0 { return out }
+    when create(context.device, info, 0 as *u8, &raw mut handle) != 0 { return out }
     mut requirements := Requirements { size: 0, alignment: 0, bits: 0 }
     requirements_fn(context.device, handle, &raw mut requirements)
     allocation := allocate_memory(context, requirements, 6)
@@ -137,19 +152,38 @@ pub fun open(getter: *u8, device: *u8, physical: *u8, instance_getter: *u8, inst
     context.getter = getter context.device = device context.physical = physical context.instance_getter = instance_getter context.instance = instance context.queue = queue context.family = family
     context.sun_x = -0.4 context.sun_y = -1.0 context.sun_z = -0.3 context.sun_intensity = 0.8 context.sun_color = 4294967295
     context.ambient_r = 1.0 context.ambient_g = 1.0 context.ambient_b = 1.0 context.ambient_intensity = 0.25
-    context.fog = three_d::Fog::off()
-    context.point_light = three_d::PointLight::off()
-    mut bindings := Bindings { image: Binding { binding: 0, kind: 2, count: 1, stages: 16, immutable: 0 as *u8 }, sampler: Binding { binding: 1, kind: 0, count: 1, stages: 16, immutable: 0 as *u8 } }
-    mut info := LayoutInfo { kind: 32, next: 0 as *u8, flags: 0, count: 2, bindings: (&raw bindings) as *u8 }
+    context.fog_enabled = false
+    context.point_intensity = 0.0
+    bindings_storage := memory::AbiStorage::new(sizeof(Bindings))
+    bindings := bindings_storage.pointer as *Bindings
+    bindings.image = Binding { binding: 0, kind: 2, count: 1, stages: 16, immutable: 0 as *u8 }
+    bindings.sampler = Binding { binding: 1, kind: 0, count: 1, stages: 16, immutable: 0 as *u8 }
+    info_storage := memory::AbiStorage::new(sizeof(LayoutInfo))
+    info := info_storage.pointer as *LayoutInfo
+    info.kind = 32
+    info.next = 0 as *u8
+    info.flags = 0
+    info.count = 2
+    info.bindings = (bindings) as *u8
     create_layout: MbLayoutFn = proc(context, "vkCreateDescriptorSetLayout") as MbLayoutFn
     mut layout := 0 as *u8
-    when create_layout(device, &raw mut info, 0 as *u8, &raw mut layout) != 0 { close(context) return 0 as *Context }
+    when create_layout(device, info, 0 as *u8, &raw mut layout) != 0 { close(context) return 0 as *Context }
     context.set_layout = layout
-    mut sizes := PoolSizes { image: PoolSize { kind: 2, count: 256 }, sampler: PoolSize { kind: 0, count: 256 } }
-    mut pool_info := PoolInfo { kind: 33, next: 0 as *u8, flags: 0, max_sets: 256, count: 2, sizes: (&raw sizes) as *u8 }
+    sizes_storage := memory::AbiStorage::new(sizeof(PoolSizes))
+    sizes := sizes_storage.pointer as *PoolSizes
+    sizes.image = PoolSize { kind: 2, count: 256 }
+    sizes.sampler = PoolSize { kind: 0, count: 256 }
+    pool_info_storage := memory::AbiStorage::new(sizeof(PoolInfo))
+    pool_info := pool_info_storage.pointer as *PoolInfo
+    pool_info.kind = 33
+    pool_info.next = 0 as *u8
+    pool_info.flags = 0
+    pool_info.max_sets = 256
+    pool_info.count = 2
+    pool_info.sizes = (sizes) as *u8
     create_pool: MbPoolFn = proc(context, "vkCreateDescriptorPool") as MbPoolFn
     mut pool := 0 as *u8
-    when create_pool(device, &raw mut pool_info, 0 as *u8, &raw mut pool) != 0 { close(context) return 0 as *Context }
+    when create_pool(device, pool_info, 0 as *u8, &raw mut pool) != 0 { close(context) return 0 as *Context }
     context.descriptor_pool = pool
     cube := assets::Mesh::cube() plane := assets::Mesh::plane() sphere := assets::Mesh::sphere(32, 16) white := texture::Texture::white()
     context.cube = cube.storage() assets::retain_mesh(context.cube)
@@ -228,21 +262,62 @@ fun upload_image(context: *Context, source: *texture::TextureData, image: *u8) -
     submit: MbSubmitFn = proc(context, "vkQueueSubmit") as MbSubmitFn
     wait: MbEndFn = proc(context, "vkQueueWaitIdle") as MbEndFn
     mut pool := 0 as *u8 mut command := 0 as *u8 mut success := false
-    mut pool_info := CommandPool { kind: 39, next: 0 as *u8, flags: 1, family: context.family }
-    when create(context.device, &raw mut pool_info, 0 as *u8, &raw mut pool) == 0 {
-        mut alloc := CommandAlloc { kind: 40, next: 0 as *u8, pool: pool, level: 0, count: 1 }
-        when allocate(context.device, &raw mut alloc, &raw mut command) == 0 {
-            mut info := CommandBegin { kind: 42, next: 0 as *u8, flags: 1, inherit: 0 as *u8 }
-            when begin(command, &raw mut info) == 0 {
-                mut transition := Barrier { kind: 45, next: 0 as *u8, src: 0, dst: 4096, old: 0, new: 7, src_family: 4294967295, dst_family: 4294967295, image: image, aspect: 1, mip: 0, mips: 1, layer: 0, layers: 1 }
-                barrier(command, 1, 4096, 0, 0, 0 as *u8, 0, 0 as *u8, 1, &raw mut transition)
+    pool_info_storage := memory::AbiStorage::new(sizeof(CommandPool))
+    pool_info := pool_info_storage.pointer as *CommandPool
+    pool_info.kind = 39
+    pool_info.next = 0 as *u8
+    pool_info.flags = 1
+    pool_info.family = context.family
+    when create(context.device, pool_info, 0 as *u8, &raw mut pool) == 0 {
+        alloc_storage := memory::AbiStorage::new(sizeof(CommandAlloc))
+        alloc := alloc_storage.pointer as *CommandAlloc
+        alloc.kind = 40
+        alloc.next = 0 as *u8
+        alloc.pool = pool
+        alloc.level = 0
+        alloc.count = 1
+        when allocate(context.device, alloc, &raw mut command) == 0 {
+            info_storage := memory::AbiStorage::new(sizeof(CommandBegin))
+            info := info_storage.pointer as *CommandBegin
+            info.kind = 42
+            info.next = 0 as *u8
+            info.flags = 1
+            info.inherit = 0 as *u8
+            when begin(command, info) == 0 {
+                transition_storage := memory::AbiStorage::new(sizeof(Barrier))
+                transition := transition_storage.pointer as *Barrier
+                transition.kind = 45
+                transition.next = 0 as *u8
+                transition.src = 0
+                transition.dst = 4096
+                transition.old = 0
+                transition.new = 7
+                transition.src_family = 4294967295
+                transition.dst_family = 4294967295
+                transition.image = image
+                transition.aspect = 1
+                transition.mip = 0
+                transition.mips = 1
+                transition.layer = 0
+                transition.layers = 1
+                barrier(command, 1, 4096, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
                 mut region := CopyRegion { offset: 0, row: 0, height: 0, aspect: 1, mip: 0, layer: 0, layers: 1, x: 0, y: 0, z: 0, width: source.width, extent_height: source.height, depth: 1 }
                 copy(command, staging.handle, image, 7, 1, &raw mut region)
                 transition.src = 4096 transition.dst = 32 transition.old = 7 transition.new = 5
-                barrier(command, 4096, 128, 0, 0, 0 as *u8, 0, 0 as *u8, 1, &raw mut transition)
+                barrier(command, 4096, 128, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
                 when end(command) == 0 {
-                    mut submitted := Submit { kind: 4, next: 0 as *u8, wait_count: 0, waits: 0 as *u8, stages: 0 as *u8, count: 1, commands: (&raw command) as *u8, signal_count: 0, signals: 0 as *u8 }
-                    when submit(context.queue, 1, &raw mut submitted, 0 as *u8) == 0 { success = wait(context.queue) == 0 }
+                    submitted_storage := memory::AbiStorage::new(sizeof(Submit))
+                    submitted := submitted_storage.pointer as *Submit
+                    submitted.kind = 4
+                    submitted.next = 0 as *u8
+                    submitted.wait_count = 0
+                    submitted.waits = 0 as *u8
+                    submitted.stages = 0 as *u8
+                    submitted.count = 1
+                    submitted.commands = (&raw command) as *u8
+                    submitted.signal_count = 0
+                    submitted.signals = 0 as *u8
+                    when submit(context.queue, 1, submitted, 0 as *u8) == 0 { success = wait(context.queue) == 0 }
                 }
             }
         }
@@ -257,33 +332,96 @@ pub fun image(context: *Context, source: *texture::TextureData) -> *ImageEntry {
     while !pointer_is_null(entry as *u8) { when entry.source == source { return entry } entry = entry.next count += 1 }
     when count >= 256 { return 0 as *ImageEntry }
     mut image := 0 as *u8 mut allocation := 0 as *u8 mut view := 0 as *u8 mut sampler := 0 as *u8 mut set := 0 as *u8
-    mut info := ImageInfo { kind: 14, next: 0 as *u8, flags: 0, image_type: 1, format: 37, width: source.width, height: source.height, depth: 1, mips: 1, layers: 1, samples: 1, tiling: 0, usage: 6, sharing: 0, count: 0, families: 0 as *u8, initial: 0 }
+    info_storage := memory::AbiStorage::new(sizeof(ImageInfo))
+    info := info_storage.pointer as *ImageInfo
+    info.kind = 14
+    info.next = 0 as *u8
+    info.flags = 0
+    info.image_type = 1
+    info.format = 37
+    info.width = source.width
+    info.height = source.height
+    info.depth = 1
+    info.mips = 1
+    info.layers = 1
+    info.samples = 1
+    info.tiling = 0
+    info.usage = 6
+    info.sharing = 0
+    info.count = 0
+    info.families = 0 as *u8
+    info.initial = 0
     create: MbImageFn = proc(context, "vkCreateImage") as MbImageFn
     requirements_fn: MbRequirementsFn = proc(context, "vkGetImageMemoryRequirements") as MbRequirementsFn
     bind: MbBindFn = proc(context, "vkBindImageMemory") as MbBindFn
     mut success := false
-    when create(context.device, &raw mut info, 0 as *u8, &raw mut image) == 0 {
+    when create(context.device, info, 0 as *u8, &raw mut image) == 0 {
         mut requirements := Requirements { size: 0, alignment: 0, bits: 0 }
         requirements_fn(context.device, image, &raw mut requirements)
         allocation = allocate_memory(context, requirements, 1)
         when pointer_is_null(allocation) { allocation = allocate_memory(context, requirements, 0) }
         when !pointer_is_null(allocation) && bind(context.device, image, allocation, 0) == 0 && upload_image(context, source, image) {
-            mut view_info := ViewInfo { kind: 15, next: 0 as *u8, flags: 0, image: image, view_type: 1, format: 37, r: 0, g: 0, b: 0, a: 0, aspect: 1, mip: 0, mips: 1, layer: 0, layers: 1 }
+            view_info_storage := memory::AbiStorage::new(sizeof(ViewInfo))
+            view_info := view_info_storage.pointer as *ViewInfo
+            view_info.kind = 15
+            view_info.next = 0 as *u8
+            view_info.flags = 0
+            view_info.image = image
+            view_info.view_type = 1
+            view_info.format = 37
+            view_info.r = 0
+            view_info.g = 0
+            view_info.b = 0
+            view_info.a = 0
+            view_info.aspect = 1
+            view_info.mip = 0
+            view_info.mips = 1
+            view_info.layer = 0
+            view_info.layers = 1
             create_view: MbViewFn = proc(context, "vkCreateImageView") as MbViewFn
-            mut sampler_info := SamplerInfo { kind: 31, next: 0 as *u8, flags: 0, mag: 1, min: 1, mip: 1, u: 0, v: 0, w: 0, bias: 0.0, anisotropy: 0, max_anisotropy: 1.0, compare: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0, border: 0, unnormalized: 0 }
+            sampler_info_storage := memory::AbiStorage::new(sizeof(SamplerInfo))
+            sampler_info := sampler_info_storage.pointer as *SamplerInfo
+            sampler_info.kind = 31
+            sampler_info.next = 0 as *u8
+            sampler_info.flags = 0
+            sampler_info.mag = 1
+            sampler_info.min = 1
+            sampler_info.mip = 1
+            sampler_info.u = 0
+            sampler_info.v = 0
+            sampler_info.w = 0
+            sampler_info.bias = 0.0
+            sampler_info.anisotropy = 0
+            sampler_info.max_anisotropy = 1.0
+            sampler_info.compare = 0
+            sampler_info.compare_op = 0
+            sampler_info.min_lod = 0.0
+            sampler_info.max_lod = 0.0
+            sampler_info.border = 0
+            sampler_info.unnormalized = 0
             create_sampler: MbSamplerFn = proc(context, "vkCreateSampler") as MbSamplerFn
-            when create_view(context.device, &raw mut view_info, 0 as *u8, &raw mut view) == 0 && create_sampler(context.device, &raw mut sampler_info, 0 as *u8, &raw mut sampler) == 0 {
+            when create_view(context.device, view_info, 0 as *u8, &raw mut view) == 0 && create_sampler(context.device, sampler_info, 0 as *u8, &raw mut sampler) == 0 {
                 mut layout := context.set_layout
-                mut alloc := SetAlloc { kind: 34, next: 0 as *u8, pool: context.descriptor_pool, count: 1, layouts: (&raw layout) as *u8 }
+                alloc_storage := memory::AbiStorage::new(sizeof(SetAlloc))
+                alloc := alloc_storage.pointer as *SetAlloc
+                alloc.kind = 34
+                alloc.next = 0 as *u8
+                alloc.pool = context.descriptor_pool
+                alloc.count = 1
+                alloc.layouts = (&raw layout) as *u8
                 allocate_set: MbSetAllocFn = proc(context, "vkAllocateDescriptorSets") as MbSetAllocFn
-                when allocate_set(context.device, &raw mut alloc, &raw mut set) == 0 {
-                    mut descriptor := DescriptorImage { sampler: sampler, view: view, layout: 5 }
-                    mut writes := Writes {
-                        image: Write { kind: 35, next: 0 as *u8, set: set, binding: 0, element: 0, count: 1, descriptor_type: 2, images: (&raw descriptor) as *u8, buffers: 0 as *u8, texels: 0 as *u8 },
-                        sampler: Write { kind: 35, next: 0 as *u8, set: set, binding: 1, element: 0, count: 1, descriptor_type: 0, images: (&raw descriptor) as *u8, buffers: 0 as *u8, texels: 0 as *u8 },
-                    }
+                when allocate_set(context.device, alloc, &raw mut set) == 0 {
+                    descriptor_storage := memory::AbiStorage::new(sizeof(DescriptorImage))
+                    descriptor := descriptor_storage.pointer as *DescriptorImage
+                    descriptor.sampler = sampler
+                    descriptor.view = view
+                    descriptor.layout = 5
+                    writes_storage := memory::AbiStorage::new(sizeof(Writes))
+                    writes := writes_storage.pointer as *Writes
+                    writes.image = Write { kind: 35, next: 0 as *u8, set: set, binding: 0, element: 0, count: 1, descriptor_type: 2, images: (descriptor) as *u8, buffers: 0 as *u8, texels: 0 as *u8 }
+                    writes.sampler = Write { kind: 35, next: 0 as *u8, set: set, binding: 1, element: 0, count: 1, descriptor_type: 0, images: (descriptor) as *u8, buffers: 0 as *u8, texels: 0 as *u8 }
                     update: MbWriteFn = proc(context, "vkUpdateDescriptorSets") as MbWriteFn
-                    update(context.device, 2, &raw mut writes, 0, 0 as *u8)
+                    update(context.device, 2, writes, 0, 0 as *u8)
                     success = true
                 }
             }

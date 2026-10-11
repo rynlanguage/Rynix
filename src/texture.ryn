@@ -1,5 +1,6 @@
-// PNG decoder uses the Windows Imaging Component. No native companion DLL is required.
+// PNG decoder through WIC on Windows and libpng on Linux. The interop and ownership are Ryn.
 use rynix::memory
+use std::system
 use rynix::file_data
 #[repr(C)]
 struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
@@ -43,6 +44,7 @@ type WicConvertFn = extern "C" fun(*u8, *u8, *Guid, u32, *u8, f64, u32) -> i32
 type WicSizeFn = extern "C" fun(*u8, *u32, *u32) -> i32
 type WicCopyFn = extern "C" fun(*u8, *u8, u32, u32, *u8) -> i32
 pub fun decode(bytes: *u8, length: u64) -> Texture {
+    when system::os() == "linux" { return decode_png(bytes, length) }
     mut result := 0 as *TextureData
     when pointer_is_null(bytes) || length < 8 || length > 268435456 { return Texture { data: result } }
     // This API deliberately accepts PNG only, rather than claiming support for every WIC codec.
@@ -101,4 +103,34 @@ extend Texture {
     pub fun is_ready(self) -> bool => !pointer_is_null(self.data as *u8)
     pub fun width(self) -> u32 { when !self.is_ready() { return 0 } return self.data.width }
     pub fun height(self) -> u32 { when !self.is_ready() { return 0 } return self.data.height }
+}
+
+// libpng 1.6 simplified API: bounded RGBA8 decoding, including embedded GLB PNGs.
+#[repr(C)]
+struct PngImage { opaque: *u8, version: u32, width: u32, height: u32, format: u32, flags: u32, entries: u32, error: u32, message: [u8; 64] }
+type PngBeginFn = extern "C" fun(*PngImage, *u8, u64) -> i32
+type PngFinishFn = extern "C" fun(*PngImage, *u8, *u8, i32, *u8) -> i32
+type PngFreeFn = extern "C" fun(*PngImage)
+fun decode_png(bytes: *u8, length: u64) -> Texture {
+    mut result := 0 as *TextureData
+    when pointer_is_null(bytes) || length < 8 || length > 268435456 { return Texture { data: result } }
+    library := load_library("libpng16.so.16")
+    when pointer_is_null(library) { return Texture { data: result } }
+    when !memory::has_symbol(library, "png_image_begin_read_from_memory") || !memory::has_symbol(library, "png_image_finish_read") || !memory::has_symbol(library, "png_image_free") { unload_library(library) return Texture { data: result } }
+    begin: PngBeginFn = load_symbol(library, "png_image_begin_read_from_memory") as PngBeginFn
+    finish: PngFinishFn = load_symbol(library, "png_image_finish_read") as PngFinishFn
+    free: PngFreeFn = load_symbol(library, "png_image_free") as PngFreeFn
+    image_storage := memory::AbiStorage::new(sizeof(PngImage))
+    image := image_storage.pointer as *PngImage
+    *image = PngImage { opaque: 0 as *u8, version: 1, width: 0, height: 0, format: 0, flags: 0, entries: 0, error: 0, message: [0; 64] }
+    when begin(image, bytes, length) != 0 {
+        image.format = 3
+        result = allocate(image.width, image.height)
+        when !pointer_is_null(result as *u8) {
+            when finish(image, 0 as *u8, result.pixels, 0, 0 as *u8) == 0 { release(result) result = 0 as *TextureData }
+        }
+    }
+    free(image)
+    unload_library(library)
+    return Texture { data: result }
 }

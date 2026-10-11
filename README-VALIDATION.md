@@ -1,3 +1,60 @@
+# Rynix 0.3.2 validation — 2026-10-11
+
+Run `python3 tools/test.py --native` from the Rynix root with installed Ryn 0.1.7.
+On the tested Linux x86-64/glibc desktop with an XWayland display and NVIDIA Vulkan,
+all 19 examples pass check/release build and all 14 regression programs execute
+successfully. The Ryn compiler/source tree remains unchanged by this work.
+The `fps_3d` example also cross-compiles to a Windows PE executable with the
+installed compiler; Windows runtime execution for these changes is not claimed.
+
+## CPU evidence
+
+The six portable regressions cover math, physics, geometry, fixed-step timing,
+camera projection/picking and transforms. Geometry, the perspective Camera and
+Transform3D can be imported without window/renderer modules.
+Four additional CPU programs cover starter arithmetic, FPS camera movement,
+projection and sphere winding, actual PNG/glTF/GLB assets and rejection fixtures,
+procedural generation, glyphs, tones and generated SPIR-V structure.
+
+Specific additions test small/zero vectors, ray sphere/triangle/plane/AABB hits,
+very thin walls at high velocity, nearest-face order independence, sliding,
+zero-gravity support, ledges, exact landing and invalid time, fixed-step catch-up,
+project/pick round trips and invalid cameras, inverse/nonuniform/negative-scale
+transforms, normals, bounds and unrepresentable inverses.
+
+## Native Linux evidence
+
+- `window_smoke`: open/poll, UTF-8 title, size requests, close and a second window.
+- `graphics_smoke`: present 2D/3D frames and track actual client/Vulkan dimensions,
+  including window-manager-controlled tiling and resize requests.
+- `linux_native_smoke`: create a Vulkan device, upload custom/generated meshes,
+  PNG and GLB textures/models, record plane/sphere/model/textured draws; verify
+  actual rendered clear/rectangle pixels via XGetImage; inject keyboard press,
+  repeat, release and same-poll tap; aggregate left/right Shift; render again
+  after a second window changes layout; safely close independent windows.
+- `audio_smoke`: playback/wait, completion without status polling for a sound
+  longer than the PCM buffer, stop and replacement. A Ryn POSIX worker feeds
+  ALSA independently, and joined destruction protects device/sample lifetimes.
+
+Pixel verification concerns 2D/background samples. It does not replace a full
+visual review of every 3D effect or claim a GPU/vendor matrix. Direct Wayland
+support and XInput2 raw motion are not implemented; Linux uses X11/XWayland and
+recentered core pointer motion. Renderer initialization needs 224-byte push
+constant support. Long interactive FPS/gameplay sessions and the updated Windows
+runtime remain separate validation work.
+
+## Library-side compatibility
+
+No SDL, C/Rust companion or compiler patch is used. Library ABI setup records
+with pointer/nested fields live in owned C-layout storage. Nested fields are
+written separately, pointer arrays are traversed by checked Vulkan counts, mesh
+push/lighting data are scalar records, plane generation avoids unsupported array
+slices, and alias constructors/sample output use supported native forms.
+The native shaders are still assembled in Ryn.
+
+The section below records earlier 0.3.0 Windows validation. Rust compiler paths,
+test counts and hardware results below are historical, not current evidence.
+
 # 0.3.0 validation and architecture
 
 Rynix extends the existing Win32 window, Vulkan device/swapchain, 2D pipeline,
