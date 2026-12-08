@@ -1,0 +1,261 @@
+// Voxel / Minecraft-style chunk mesh builder for Rynix.
+
+use rynix::assets
+use rynix::math
+
+pub struct ChunkBuilder {
+    pub vertices: Vec<assets::Vertex>,
+    pub indices: Vec<u32>,
+}
+
+extend ChunkBuilder {
+    pub fun new() -> ChunkBuilder {
+        return ChunkBuilder {
+            vertices: Vec<assets::Vertex>(),
+            indices: Vec<u32>(),
+        }
+    }
+
+    pub fun clear(mut self) {
+        self.vertices.clear()
+        self.indices.clear()
+    }
+
+    pub fun vertex_count(self) -> u32 => self.vertices.len() as u32
+    pub fun index_count(self) -> u32 => self.indices.len() as u32
+    pub fun face_count(self) -> u32 => (self.indices.len() / 6) as u32
+
+    pub fun add_face_uv(
+        mut self,
+        x0: f32, y0: f32, z0: f32,
+        x1: f32, y1: f32, z1: f32,
+        x2: f32, y2: f32, z2: f32,
+        x3: f32, y3: f32, z3: f32,
+        nx: f32, ny: f32, nz: f32,
+        u0: f32, v0: f32, u1: f32, v1: f32
+    ) {
+        base := self.vertices.len() as u32
+        self.vertices.push(assets::Vertex { x: x0, y: y0, z: z0, nx: nx, ny: ny, nz: nz, u: u0, v: v0 })
+        self.vertices.push(assets::Vertex { x: x1, y: y1, z: z1, nx: nx, ny: ny, nz: nz, u: u1, v: v0 })
+        self.vertices.push(assets::Vertex { x: x2, y: y2, z: z2, nx: nx, ny: ny, nz: nz, u: u1, v: v1 })
+        self.vertices.push(assets::Vertex { x: x3, y: y3, z: z3, nx: nx, ny: ny, nz: nz, u: u0, v: v1 })
+        self.indices.push(base)
+        self.indices.push(base + 1)
+        self.indices.push(base + 2)
+        self.indices.push(base)
+        self.indices.push(base + 2)
+        self.indices.push(base + 3)
+    }
+
+    pub fun add_face(
+        mut self,
+        x0: f32, y0: f32, z0: f32,
+        x1: f32, y1: f32, z1: f32,
+        x2: f32, y2: f32, z2: f32,
+        x3: f32, y3: f32, z3: f32,
+        nx: f32, ny: f32, nz: f32
+    ) {
+        self.add_face_uv(
+            x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3,
+            nx, ny, nz,
+            0.0, 0.0, 1.0, 1.0
+        )
+    }
+
+    // +Y top face
+    pub fun add_top(mut self, x: f32, y: f32, z: f32, size: f32) {
+        ty := y + size
+        self.add_face(
+            x, ty, z,
+            x, ty, z + size,
+            x + size, ty, z + size,
+            x + size, ty, z,
+            0.0, 1.0, 0.0
+        )
+    }
+
+    // -Y bottom face
+    pub fun add_bottom(mut self, x: f32, y: f32, z: f32, size: f32) {
+        self.add_face(
+            x, y, z,
+            x + size, y, z,
+            x + size, y, z + size,
+            x, y, z + size,
+            0.0, -1.0, 0.0
+        )
+    }
+
+    // -Z north face
+    pub fun add_north(mut self, x: f32, y: f32, z: f32, size: f32) {
+        self.add_face(
+            x + size, y, z,
+            x, y, z,
+            x, y + size, z,
+            x + size, y + size, z,
+            0.0, 0.0, -1.0
+        )
+    }
+
+    // +Z south face
+    pub fun add_south(mut self, x: f32, y: f32, z: f32, size: f32) {
+        sz := z + size
+        self.add_face(
+            x, y, sz,
+            x + size, y, sz,
+            x + size, y + size, sz,
+            x, y + size, sz,
+            0.0, 0.0, 1.0
+        )
+    }
+
+    // -X west face
+    pub fun add_west(mut self, x: f32, y: f32, z: f32, size: f32) {
+        self.add_face(
+            x, y, z,
+            x, y, z + size,
+            x, y + size, z + size,
+            x, y + size, z,
+            -1.0, 0.0, 0.0
+        )
+    }
+
+    // +X east face
+    pub fun add_east(mut self, x: f32, y: f32, z: f32, size: f32) {
+        ex := x + size
+        self.add_face(
+            ex, y, z + size,
+            ex, y, z,
+            ex, y + size, z,
+            ex, y + size, z + size,
+            1.0, 0.0, 0.0
+        )
+    }
+
+    pub fun add_cube(mut self, x: f32, y: f32, z: f32, size: f32) {
+        self.add_top(x, y, z, size)
+        self.add_bottom(x, y, z, size)
+        self.add_north(x, y, z, size)
+        self.add_south(x, y, z, size)
+        self.add_west(x, y, z, size)
+        self.add_east(x, y, z, size)
+    }
+
+    pub fun add_box(mut self, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+        xw := x + w
+        yh := y + h
+        zd := z + d
+        self.add_face(x, yh, z, x, yh, zd, xw, yh, zd, xw, yh, z, 0.0, 1.0, 0.0)
+        self.add_face(x, y, z, xw, y, z, xw, y, zd, x, y, zd, 0.0, -1.0, 0.0)
+        self.add_face(xw, y, z, x, y, z, x, yh, z, xw, yh, z, 0.0, 0.0, -1.0)
+        self.add_face(x, y, zd, xw, y, zd, xw, yh, zd, x, yh, zd, 0.0, 0.0, 1.0)
+        self.add_face(x, y, z, x, y, zd, x, yh, zd, x, yh, z, -1.0, 0.0, 0.0)
+        self.add_face(xw, y, zd, xw, y, z, xw, yh, z, xw, yh, zd, 1.0, 0.0, 0.0)
+    }
+
+    pub fun add_face_dir(mut self, x: f32, y: f32, z: f32, size: f32, dir: i32) {
+        when dir == 0 { self.add_top(x, y, z, size) }
+        else when dir == 1 { self.add_bottom(x, y, z, size) }
+        else when dir == 2 { self.add_north(x, y, z, size) }
+        else when dir == 3 { self.add_south(x, y, z, size) }
+        else when dir == 4 { self.add_west(x, y, z, size) }
+        else { self.add_east(x, y, z, size) }
+    }
+
+    pub fun add_cube_faces(mut self, x: f32, y: f32, z: f32, size: f32, top: bool, bottom: bool, north: bool, south: bool, west: bool, east: bool) {
+        when top { self.add_top(x, y, z, size) }
+        when bottom { self.add_bottom(x, y, z, size) }
+        when north { self.add_north(x, y, z, size) }
+        when south { self.add_south(x, y, z, size) }
+        when west { self.add_west(x, y, z, size) }
+        when east { self.add_east(x, y, z, size) }
+    }
+
+    pub fun build(self) -> assets::Mesh {
+        return assets::Mesh::new(self.vertices.as_slice(), self.indices.as_slice())
+    }
+}
+
+pub struct Chunk {
+    pub width: i32,
+    pub height: i32,
+    pub depth: i32,
+    pub blocks: Vec<u8>,
+}
+
+extend Chunk {
+    pub fun new(width: i32, height: i32, depth: i32) -> Chunk {
+        total := (width * height * depth) as u64
+        mut blocks: Vec<u8> = Vec()
+        repeat total {
+            blocks.push(0 as u8)
+        }
+        return Chunk { width: width, height: height, depth: depth, blocks: blocks }
+    }
+
+    pub fun in_bounds(self, x: i32, y: i32, z: i32) -> bool {
+        return x >= 0 && x < self.width && y >= 0 && y < self.height && z >= 0 && z < self.depth
+    }
+
+    pub fun get(self, x: i32, y: i32, z: i32) -> u8 {
+        when !self.in_bounds(x, y, z) { return 0 as u8 }
+        idx := ((y * self.depth + z) * self.width + x) as u64
+        return self.blocks[idx]
+    }
+
+    pub fun set(mut self, x: i32, y: i32, z: i32, block: u8) {
+        when !self.in_bounds(x, y, z) { return }
+        idx := ((y * self.depth + z) * self.width + x) as u64
+        self.blocks.set(idx, block)
+    }
+
+    pub fun fill(mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, block: u8) {
+        mut y := y0
+        while y <= y1 {
+            mut z := z0
+            while z <= z1 {
+                mut x := x0
+                while x <= x1 {
+                    self.set(x, y, z, block)
+                    x += 1
+                }
+                z += 1
+            }
+            y += 1
+        }
+    }
+
+    pub fun is_solid(self, x: i32, y: i32, z: i32) -> bool {
+        return self.get(x, y, z) != (0 as u8)
+    }
+
+    pub fun build_mesh(self, block_size: f32) -> assets::Mesh {
+        mut builder := ChunkBuilder::new()
+        mut y: i32 = 0
+        while y < self.height {
+            mut z: i32 = 0
+            while z < self.depth {
+                mut x: i32 = 0
+                while x < self.width {
+                    when self.is_solid(x, y, z) {
+                        wx := (x as f32) * block_size
+                        wy := (y as f32) * block_size
+                        wz := (z as f32) * block_size
+                        builder.add_cube_faces(
+                            wx, wy, wz, block_size,
+                            !self.is_solid(x, y + 1, z),
+                            !self.is_solid(x, y - 1, z),
+                            !self.is_solid(x, y, z - 1),
+                            !self.is_solid(x, y, z + 1),
+                            !self.is_solid(x - 1, y, z),
+                            !self.is_solid(x + 1, y, z)
+                        )
+                    }
+                    x += 1
+                }
+                z += 1
+            }
+            y += 1
+        }
+        return builder.build()
+    }
+}
