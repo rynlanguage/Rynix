@@ -1,7 +1,7 @@
 name: rynix
-version: 0.3.7
+version: 0.3.8
 owner: v3nn7
 dependencies:
-  rgpu: 0.2.1
+  rgpu: 0.2.2
 build:
   optimize: speed

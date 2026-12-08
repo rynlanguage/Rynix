@@ -1,0 +1,599 @@
+// AMD FSR 2 (FidelityFX Super Resolution 2) compute temporal upscaling + RCAS pipeline for Ryn-gpu.
+// Implements:
+//   1. Halton (2, 3) sub-pixel jitter sequence (`jitter_for_frame`)
+//   2. Temporal reprojection + 3x3 AABB neighborhood clamping (`fsr2_temporal_kernel_source`)
+//   3. Robust Contrast-Adaptive Sharpening (`fsr2_rcas_kernel_source`)
+
+use std::fs
+use rgpu::vk
+use rgpu::compiler
+use rgpu::memory
+
+pub struct Fsr2Jitter {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub fun halton(index: u32, base: u32) -> f32 {
+    mut f: f32 = 1.0 as f32
+    mut r: f32 = 0.0 as f32
+    mut i: u32 = index
+    while i > (0 as u32) {
+        f = f / (base as f32)
+        r = r + f * ((i % base) as f32)
+        i = i / base
+    }
+    return r
+}
+
+// Returns sub-pixel jitter in [-0.5, 0.5] using a 16-phase Halton (2, 3) sequence.
+pub fun jitter_for_frame(frame_index: u64) -> Fsr2Jitter {
+    phase := ((frame_index % (16 as u64)) as u32) + (1 as u32)
+    jx := halton(phase, 2 as u32) - (0.5 as f32)
+    jy := halton(phase, 3 as u32) - (0.5 as f32)
+    return Fsr2Jitter { x: jx, y: jy }
+}
+
+fun put_f32(base: u64, index: u64, value: f32) {
+    p := (base + index * (4 as u64)) as *f32
+    *p = value
+}
+
+pub fun fsr2_temporal_kernel_source() -> String {
+    return String("
+kernel fsr2_temporal(params: f32[], color_in: u32[], history: u32[], out_accum: u32[]) {
+    idx := global_id()
+    rw := params[0] as u32
+    rh := params[1] as u32
+    dw := params[2] as u32
+    dh := params[3] as u32
+    total := dw * dh
+    when idx < total {
+        jx := params[4]
+        jy := params[5]
+        reset := params[6]
+
+        dx := idx % dw
+        dy := idx / dw
+
+        rx_f := ((dx as f32) + 0.5) * (rw as f32) / (dw as f32) - 0.5 + jx
+        ry_f := ((dy as f32) + 0.5) * (rh as f32) / (dh as f32) - 0.5 + jy
+
+        rx_clamped := clamp(rx_f, 0.0, (rw - 1) as f32)
+        ry_clamped := clamp(ry_f, 0.0, (rh - 1) as f32)
+
+        x0 := floor(rx_clamped) as u32
+        y0 := floor(ry_clamped) as u32
+        mut x1: u32 = x0 + 1
+        when x1 >= rw { x1 = rw - 1 }
+        mut y1: u32 = y0 + 1
+        when y1 >= rh { y1 = rh - 1 }
+
+        fx := rx_clamped - (x0 as f32)
+        fy := ry_clamped - (y0 as f32)
+        ix := 1.0 - fx
+        iy := 1.0 - fy
+
+        c00 := color_in[y0 * rw + x0]
+        c10 := color_in[y0 * rw + x1]
+        c01 := color_in[y1 * rw + x0]
+        c11 := color_in[y1 * rw + x1]
+
+        r00 := ((c00 / 65536) % 256) as f32 / 255.0
+        g00 := ((c00 / 256) % 256) as f32 / 255.0
+        b00 := (c00 % 256) as f32 / 255.0
+
+        r10 := ((c10 / 65536) % 256) as f32 / 255.0
+        g10 := ((c10 / 256) % 256) as f32 / 255.0
+        b10 := (c10 % 256) as f32 / 255.0
+
+        r01 := ((c01 / 65536) % 256) as f32 / 255.0
+        g01 := ((c01 / 256) % 256) as f32 / 255.0
+        b01 := (c01 % 256) as f32 / 255.0
+
+        r11 := ((c11 / 65536) % 256) as f32 / 255.0
+        g11 := ((c11 / 256) % 256) as f32 / 255.0
+        b11 := (c11 % 256) as f32 / 255.0
+
+        w00 := ix * iy
+        w10 := fx * iy
+        w01 := ix * fy
+        w11 := fx * fy
+
+        cur_r := r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11
+        cur_g := g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11
+        cur_b := b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11
+
+        cx := floor(clamp(rx_f + 0.5, 0.0, (rw - 1) as f32)) as u32
+        cy := floor(clamp(ry_f + 0.5, 0.0, (rh - 1) as f32)) as u32
+
+        mut min_r: f32 = 1.0
+        mut min_g: f32 = 1.0
+        mut min_b: f32 = 1.0
+        mut max_r: f32 = 0.0
+        mut max_g: f32 = 0.0
+        mut max_b: f32 = 0.0
+
+        mut oy: u32 = 0
+        while oy < 3 {
+            mut sy: u32 = cy
+            when oy == 0 {
+                when cy > 0 { sy = cy - 1 }
+            } else when oy == 2 {
+                when cy + 1 < rh { sy = cy + 1 }
+            }
+            mut ox: u32 = 0
+            while ox < 3 {
+                mut sx: u32 = cx
+                when ox == 0 {
+                    when cx > 0 { sx = cx - 1 }
+                } else when ox == 2 {
+                    when cx + 1 < rw { sx = cx + 1 }
+                }
+                sc := color_in[sy * rw + sx]
+                sr := ((sc / 65536) % 256) as f32 / 255.0
+                sg := ((sc / 256) % 256) as f32 / 255.0
+                sb := (sc % 256) as f32 / 255.0
+                min_r = min(min_r, sr)
+                min_g = min(min_g, sg)
+                min_b = min(min_b, sb)
+                max_r = max(max_r, sr)
+                max_g = max(max_g, sg)
+                max_b = max(max_b, sb)
+                ox += 1
+            }
+            oy += 1
+        }
+
+        mut out_r: f32 = cur_r
+        mut out_g: f32 = cur_g
+        mut out_b: f32 = cur_b
+
+        when reset < 0.5 {
+            hc := history[idx]
+            hr := clamp(((hc / 65536) % 256) as f32 / 255.0, min_r, max_r)
+            hg := clamp(((hc / 256) % 256) as f32 / 255.0, min_g, max_g)
+            hb := clamp((hc % 256) as f32 / 255.0, min_b, max_b)
+
+            cur_luma := 0.299 * cur_r + 0.587 * cur_g + 0.114 * cur_b
+            hist_luma := 0.299 * hr + 0.587 * hg + 0.114 * hb
+            diff := abs(cur_luma - hist_luma)
+            alpha := clamp(0.16 + diff * 0.65, 0.16, 0.75)
+
+            out_r = hr * (1.0 - alpha) + cur_r * alpha
+            out_g = hg * (1.0 - alpha) + cur_g * alpha
+            out_b = hb * (1.0 - alpha) + cur_b * alpha
+        }
+
+        ir := (clamp(out_r, 0.0, 1.0) * 255.0) as u32
+        ig := (clamp(out_g, 0.0, 1.0) * 255.0) as u32
+        ib := (clamp(out_b, 0.0, 1.0) * 255.0) as u32
+        out_accum[idx] = 4278190080 + ir * 65536 + ig * 256 + ib
+    }
+}
+")
+}
+
+pub fun fsr2_rcas_kernel_source() -> String {
+    return String("
+kernel fsr2_rcas(params: f32[], accum_in: u32[], out_final: u32[]) {
+    idx := global_id()
+    dw := params[2] as u32
+    dh := params[3] as u32
+    total := dw * dh
+    when idx < total {
+        sharpness := clamp(params[7], 0.0, 1.0)
+        x := idx % dw
+        y := idx / dw
+
+        mut xm: u32 = x
+        when x > 0 { xm = x - 1 }
+        mut xp: u32 = x
+        when x + 1 < dw { xp = x + 1 }
+        mut ym: u32 = y
+        when y > 0 { ym = y - 1 }
+        mut yp: u32 = y
+        when y + 1 < dh { yp = y + 1 }
+
+        cc := accum_in[idx]
+        cn := accum_in[ym * dw + x]
+        cs := accum_in[yp * dw + x]
+        cw := accum_in[y * dw + xm]
+        ce := accum_in[y * dw + xp]
+
+        er := ((cc / 65536) % 256) as f32 / 255.0
+        eg := ((cc / 256) % 256) as f32 / 255.0
+        eb := (cc % 256) as f32 / 255.0
+
+        nr := ((cn / 65536) % 256) as f32 / 255.0
+        ng := ((cn / 256) % 256) as f32 / 255.0
+        nb := (cn % 256) as f32 / 255.0
+
+        sr := ((cs / 65536) % 256) as f32 / 255.0
+        sg := ((cs / 256) % 256) as f32 / 255.0
+        sb := (cs % 256) as f32 / 255.0
+
+        wr := ((cw / 65536) % 256) as f32 / 255.0
+        wg := ((cw / 256) % 256) as f32 / 255.0
+        wb := (cw % 256) as f32 / 255.0
+
+        exr := ((ce / 65536) % 256) as f32 / 255.0
+        exg := ((ce / 256) % 256) as f32 / 255.0
+        exb := (ce % 256) as f32 / 255.0
+
+        mn_r := min(min(nr, sr), min(wr, exr))
+        mn_g := min(min(ng, sg), min(wg, exg))
+        mn_b := min(min(nb, sb), min(wb, exb))
+        mx_r := max(max(nr, sr), max(wr, exr))
+        mx_g := max(max(ng, sg), max(wg, exg))
+        mx_b := max(max(nb, sb), max(wb, exb))
+
+        el := 0.5 * eg + 0.25 * er + 0.25 * eb
+        mn_l := 0.5 * mn_g + 0.25 * mn_r + 0.25 * mn_b
+        mx_l := 0.5 * mx_g + 0.25 * mx_r + 0.25 * mx_b
+        nz := clamp(1.0 - abs(mx_l - mn_l) * 2.5, 0.0, 1.0)
+        w := -(0.1875 * sharpness * nz)
+        rcp := 1.0 / (1.0 + 4.0 * w)
+
+        out_r := clamp((er + w * (nr + sr + wr + exr)) * rcp, min(mn_r, er), max(mx_r, er))
+        out_g := clamp((eg + w * (ng + sg + wg + exg)) * rcp, min(mn_g, eg), max(mx_g, eg))
+        out_b := clamp((eb + w * (nb + sb + wb + exb)) * rcp, min(mn_b, eb), max(mx_b, eb))
+
+        ir := (clamp(out_r, 0.0, 1.0) * 255.0) as u32
+        ig := (clamp(out_g, 0.0, 1.0) * 255.0) as u32
+        ib := (clamp(out_b, 0.0, 1.0) * 255.0) as u32
+        out_final[idx] = 4278190080 + ir * 65536 + ig * 256 + ib
+    }
+}
+")
+}
+
+fun empty_compute() -> vk::Compute {
+    return vk::Compute {
+        table: 0 as *u8,
+        state: 0 as *u8,
+        device: 0,
+        queue: 0,
+        bindings: 0,
+        shader: 0,
+        set_layout: 0,
+        pipeline_layout: 0,
+        pipeline: 0,
+        pool: 0,
+        set: 0,
+        command_pool: 0,
+        command: 0,
+        fence: 0,
+        error: String(""),
+    }
+}
+
+fun empty_buffer() -> vk::Buffer {
+    return vk::Buffer {
+        table: 0 as *u8,
+        device: 0,
+        state: 0 as *u8,
+        handle: 0,
+        memory: 0,
+        dedicated: false,
+        pool_offset: 0,
+        pool_size: 0,
+        size: 0,
+        data: 0 as *u8,
+        error: String(""),
+    }
+}
+
+pub struct Fsr2Context {
+    pub gpu: vk::Gpu,
+    pub temporal_pipe: vk::Compute,
+    pub rcas_pipe: vk::Compute,
+    pub params_buf: vk::Buffer,
+    pub in_buf: vk::Buffer,
+    pub hist_buf: vk::Buffer,
+    pub accum_buf: vk::Buffer,
+    pub out_buf: vk::Buffer,
+    pub params_bytes: u64,
+    pub in_bytes: u64,
+    pub disp_bytes: u64,
+    pub params_host: u64,
+    pub out_host: u64,
+    pub render_w: u32,
+    pub render_h: u32,
+    pub display_w: u32,
+    pub display_h: u32,
+    pub sharpness: f32,
+    pub history_parity: bool,
+    pub error: String,
+}
+
+fun make_failed_ctx(
+    gpu: vk::Gpu,
+    tp: vk::Compute,
+    rp: vk::Compute,
+    pb: vk::Buffer,
+    ib: vk::Buffer,
+    hb: vk::Buffer,
+    ab: vk::Buffer,
+    ob: vk::Buffer,
+    rw: u32,
+    rh: u32,
+    dw: u32,
+    dh: u32,
+    err: String,
+) -> Fsr2Context {
+    return Fsr2Context {
+        gpu: gpu,
+        temporal_pipe: tp,
+        rcas_pipe: rp,
+        params_buf: pb,
+        in_buf: ib,
+        hist_buf: hb,
+        accum_buf: ab,
+        out_buf: ob,
+        params_bytes: 0,
+        in_bytes: 0,
+        disp_bytes: 0,
+        params_host: 0,
+        out_host: 0,
+        render_w: rw,
+        render_h: rh,
+        display_w: dw,
+        display_h: dh,
+        sharpness: 0.75 as f32,
+        history_parity: false,
+        error: err,
+    }
+}
+
+extend Fsr2Context {
+    pub fun new(render_w: u32, render_h: u32, display_w: u32, display_h: u32) -> Fsr2Context {
+        gpu := vk::open()
+        when !gpu.ok() {
+            err := gpu.error.clone()
+            return make_failed_ctx(gpu, empty_compute(), empty_compute(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+
+        c_temp := compiler::compile(fsr2_temporal_kernel_source())
+        when !c_temp.error.is_empty() {
+            return make_failed_ctx(gpu, empty_compute(), empty_compute(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, c_temp.error.clone())
+        }
+
+        c_rcas := compiler::compile(fsr2_rcas_kernel_source())
+        when !c_rcas.error.is_empty() {
+            return make_failed_ctx(gpu, empty_compute(), empty_compute(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, c_rcas.error.clone())
+        }
+
+        tp := gpu.compute_words(c_temp.words, c_temp.bindings)
+        when !tp.ok() {
+            err := tp.error.clone()
+            return make_failed_ctx(gpu, tp, empty_compute(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+
+        rp := gpu.compute_words(c_rcas.words, c_rcas.bindings)
+        when !rp.ok() {
+            err := rp.error.clone()
+            return make_failed_ctx(gpu, tp, rp, empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+
+        params_bytes: u64 = 32
+        in_bytes := (render_w as u64) * (render_h as u64) * (4 as u64)
+        disp_bytes := (display_w as u64) * (display_h as u64) * (4 as u64)
+
+        pb := gpu.buffer(params_bytes)
+        when !pb.ok() {
+            err := pb.error.clone()
+            return make_failed_ctx(gpu, tp, rp, pb, empty_buffer(), empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+        ib := gpu.buffer(in_bytes)
+        when !ib.ok() {
+            err := ib.error.clone()
+            return make_failed_ctx(gpu, tp, rp, pb, ib, empty_buffer(), empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+        hb := gpu.buffer(disp_bytes)
+        when !hb.ok() {
+            err := hb.error.clone()
+            return make_failed_ctx(gpu, tp, rp, pb, ib, hb, empty_buffer(), empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+        ab := gpu.buffer(disp_bytes)
+        when !ab.ok() {
+            err := ab.error.clone()
+            return make_failed_ctx(gpu, tp, rp, pb, ib, hb, ab, empty_buffer(), render_w, render_h, display_w, display_h, err)
+        }
+        ob := gpu.buffer(disp_bytes)
+        when !ob.ok() {
+            err := ob.error.clone()
+            return make_failed_ctx(gpu, tp, rp, pb, ib, hb, ab, ob, render_w, render_h, display_w, display_h, err)
+        }
+
+        params_host := memory::alloc(params_bytes)
+        out_host := memory::alloc(disp_bytes)
+
+        return Fsr2Context {
+            gpu: gpu,
+            temporal_pipe: tp,
+            rcas_pipe: rp,
+            params_buf: pb,
+            in_buf: ib,
+            hist_buf: hb,
+            accum_buf: ab,
+            out_buf: ob,
+            params_bytes: params_bytes,
+            in_bytes: in_bytes,
+            disp_bytes: disp_bytes,
+            params_host: params_host,
+            out_host: out_host,
+            render_w: render_w,
+            render_h: render_h,
+            display_w: display_w,
+            display_h: display_h,
+            sharpness: 0.75 as f32,
+            history_parity: false,
+            error: String(""),
+        }
+    }
+
+    pub fun ok(self) -> bool {
+        return self.error.is_empty()
+    }
+
+    pub fun set_sharpness(mut self, sharpness: f32) {
+        self.sharpness = sharpness
+    }
+
+    pub fun upscale(mut self, src_argb_host: u64, jitter_x: f32, jitter_y: f32, reset_history: bool) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+
+        put_f32(self.params_host, 0 as u64, self.render_w as f32)
+        put_f32(self.params_host, 1 as u64, self.render_h as f32)
+        put_f32(self.params_host, 2 as u64, self.display_w as f32)
+        put_f32(self.params_host, 3 as u64, self.display_h as f32)
+        put_f32(self.params_host, 4 as u64, jitter_x)
+        put_f32(self.params_host, 5 as u64, jitter_y)
+        reset_f := when reset_history { 1.0 as f32 } else { 0.0 as f32 }
+        put_f32(self.params_host, 6 as u64, reset_f)
+        put_f32(self.params_host, 7 as u64, self.sharpness)
+
+        perr := self.gpu.upload(self.params_buf.handle, self.params_bytes, self.params_host)
+        when !perr.is_empty() { return perr }
+        ierr := self.gpu.upload(self.in_buf.handle, self.in_bytes, src_argb_host)
+        when !ierr.is_empty() { return ierr }
+
+        // Ping-pong between hist_buf and accum_buf so temporal history persists across frames.
+        mut hist_handle := self.hist_buf.handle
+        mut accum_handle := self.accum_buf.handle
+        when self.history_parity {
+            hist_handle = self.accum_buf.handle
+            accum_handle = self.hist_buf.handle
+        }
+
+        disp_pixels := (self.display_w as u64) * (self.display_h as u64)
+        groups := (disp_pixels + (63 as u64)) / (64 as u64)
+
+        mut t_handles := Vec<u64>()
+        t_handles.push(self.params_buf.handle)
+        t_handles.push(self.in_buf.handle)
+        t_handles.push(hist_handle)
+        t_handles.push(accum_handle)
+        mut t_sizes := Vec<u64>()
+        t_sizes.push(self.params_bytes)
+        t_sizes.push(self.in_bytes)
+        t_sizes.push(self.disp_bytes)
+        t_sizes.push(self.disp_bytes)
+
+        terr := self.temporal_pipe.run_all(t_handles, t_sizes, groups)
+        when !terr.is_empty() { return terr }
+
+        mut r_handles := Vec<u64>()
+        r_handles.push(self.params_buf.handle)
+        r_handles.push(accum_handle)
+        r_handles.push(self.out_buf.handle)
+        mut r_sizes := Vec<u64>()
+        r_sizes.push(self.params_bytes)
+        r_sizes.push(self.disp_bytes)
+        r_sizes.push(self.disp_bytes)
+
+        rerr := self.rcas_pipe.run_all(r_handles, r_sizes, groups)
+        when !rerr.is_empty() { return rerr }
+
+        self.history_parity = !self.history_parity
+        return self.gpu.download(self.out_buf.handle, self.disp_bytes, self.out_host)
+    }
+
+    pub fun pixel(self, x: u32, y: u32) -> u32 {
+        when x >= self.display_w || y >= self.display_h {
+            return 0 as u32
+        }
+        idx := (y as u64) * (self.display_w as u64) + (x as u64)
+        return memory::get32(self.out_host, idx * (4 as u64))
+    }
+
+    pub fun pixels_ptr(self) -> u64 {
+        return self.out_host
+    }
+
+    pub fun write_ppm(self, path: String) -> bool {
+        mut out := String("P3\n")
+        out.append(String(self.display_w))
+        out.append(" ")
+        out.append(String(self.display_h))
+        out.append("\n255\n")
+        mut y: u32 = 0
+        while y < self.display_h {
+            mut x: u32 = 0
+            while x < self.display_w {
+                px := self.pixel(x, y)
+                r := (px >> (16 as u32)) & (255 as u32)
+                g := (px >> (8 as u32)) & (255 as u32)
+                b := px & (255 as u32)
+                out.append(String(r))
+                out.append(" ")
+                out.append(String(g))
+                out.append(" ")
+                out.append(String(b))
+                out.append("\n")
+                x += (1 as u32)
+            }
+            y += (1 as u32)
+        }
+        return fs::write(path, out)
+    }
+
+    pub fun release(mut self) {
+        when self.params_host != (0 as u64) {
+            memory::release(self.params_host)
+            self.params_host = 0 as u64
+        }
+        when self.out_host != (0 as u64) {
+            memory::release(self.out_host)
+            self.out_host = 0 as u64
+        }
+    }
+}
+
+#[test]
+fun test_fsr2_kernels_compile() {
+    c1 := compiler::compile(fsr2_temporal_kernel_source())
+    assert(c1.error.is_empty())
+    assert(c1.bindings == (4 as u32))
+    c2 := compiler::compile(fsr2_rcas_kernel_source())
+    assert(c2.error.is_empty())
+    assert(c2.bindings == (3 as u32))
+    j := jitter_for_frame(1 as u64)
+    assert(j.x >= (-0.5 as f32) && j.x <= (0.5 as f32))
+    assert(j.y >= (-0.5 as f32) && j.y <= (0.5 as f32))
+}
+
+#[test]
+fun test_fsr2_upscale_on_gpu() {
+    mut ctx := Fsr2Context::new(32 as u32, 32 as u32, 64 as u32, 64 as u32)
+    when ctx.ok() {
+        src := memory::alloc((32 as u64) * (32 as u64) * (4 as u64))
+        mut y: u32 = 0
+        while y < (32 as u32) {
+            mut x: u32 = 0
+            while x < (32 as u32) {
+                col := when x < (16 as u32) { 4294901760 as u32 } else { 4278190335 as u32 }
+                idx := (y as u64) * (32 as u64) + (x as u64)
+                memory::put32(src, idx * (4 as u64), col)
+                x += (1 as u32)
+            }
+            y += (1 as u32)
+        }
+        j0 := jitter_for_frame(0 as u64)
+        e0 := ctx.upscale(src, j0.x, j0.y, true)
+        assert(e0.is_empty())
+        j1 := jitter_for_frame(1 as u64)
+        e1 := ctx.upscale(src, j1.x, j1.y, false)
+        assert(e1.is_empty())
+        left := ctx.pixel(8 as u32, 32 as u32)
+        right := ctx.pixel(56 as u32, 32 as u32)
+        assert(left != (0 as u32))
+        assert(right != (0 as u32))
+        assert(left != right)
+        memory::release(src)
+    }
+    ctx.release()
+}

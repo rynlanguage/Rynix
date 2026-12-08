@@ -1,0 +1,311 @@
+// Compute kernels written in Ryn. Each function builds the SPIR-V module of one kernel with `spirv::Module`
+// and returns its words; `Gpu.compute_words` turns the words into a pipeline. Every kernel runs one
+// invocation per element of its buffers and does nothing past the end of them, so the workgroup count is
+// `(elements + 63) / 64`.
+
+use rgpu::spirv
+
+// values[i] = 2 * values[i] + 1, over the one storage buffer at binding 0.
+pub fun add_one() -> Vec<u32> {
+    mut m := spirv::Module::new()
+    values := m.storage_buffer(0)
+    gid := m.global_invocation_id()
+    main := m.begin_main()
+
+    two := m.const_u32(2)
+    one := m.const_u32(1)
+    index_ptr := m.component(gid, 0)
+    index := m.load_u32(index_ptr)
+    count := m.array_length(values, 0)
+    inside := m.ult(index, count)
+
+    body := m.new_id()
+    done := m.new_id()
+    m.selection_merge(done)
+    m.branch_if(inside, body, done)
+    m.label_id(body)
+    element := m.element(values, index)
+    value := m.load_u32(element)
+    doubled := m.mul(value, two)
+    result := m.add(doubled, one)
+    m.store_u32(element, result)
+    m.branch(done)
+    m.label_id(done)
+    m.ret()
+    m.end_function()
+
+    mut interface: Vec<u32> = Vec()
+    interface.push(gid)
+    m.entry_point(main, interface, 64)
+    return m.finish()
+}
+
+// out[i] = 3 * a[i] + b[i], over the storage buffers a (binding 0), b (binding 1) and out (binding 2).
+pub fun scale_add() -> Vec<u32> {
+    mut m := spirv::Module::new()
+    a := m.storage_buffer(0)
+    b := m.storage_buffer(1)
+    out := m.storage_buffer(2)
+    gid := m.global_invocation_id()
+    main := m.begin_main()
+
+    zero := m.const_u32(0)
+    three := m.const_u32(3)
+    index_ptr := m.component(gid, 0)
+    index := m.load_u32(index_ptr)
+    count := m.array_length(out, 0)
+    inside := m.ult(index, count)
+
+    body := m.new_id()
+    done := m.new_id()
+    m.selection_merge(done)
+    m.branch_if(inside, body, done)
+    m.label_id(body)
+    a_ptr := m.element(a, index)
+    a_value := m.load_u32(a_ptr)
+    b_ptr := m.element(b, index)
+    b_value := m.load_u32(b_ptr)
+    scaled := m.mul(a_value, three)
+    sum := m.add(scaled, b_value)
+    out_ptr := m.element(out, index)
+    m.store_u32(out_ptr, sum)
+    m.branch(done)
+    m.label_id(done)
+    m.ret()
+    m.end_function()
+
+    mut interface: Vec<u32> = Vec()
+    interface.push(gid)
+    m.entry_point(main, interface, 64)
+    return m.finish()
+}
+
+// out[g] = the sum of in[64 g .. 64 g + 63], one value per workgroup of 64 invocations (elements past the end of
+// `in` count as 0). Binding 0 is the input, binding 1 the output, which needs ceil(n / 64) elements.
+// Each workgroup loads its 64 values into workgroup memory, then halves the number of active lanes at every
+// step of a loop (stride 32, 16, ..., 1) while the barrier keeps the steps in order; lane 0 writes the sum.
+pub fun reduce_sum64() -> Vec<u32> {
+    mut m := spirv::Module::new()
+    input := m.storage_buffer(0)
+    output := m.storage_buffer(1)
+    gid := m.global_invocation_id()
+    lid := m.local_invocation_id()
+    wid := m.workgroup_id()
+    shared := m.shared_u32(64)
+    main := m.begin_main()
+
+    // Function-local variables come first in the entry block.
+    zero := m.const_u32(0)
+    one := m.const_u32(1)
+    half_of_group := m.const_u32(32)
+    loaded := m.local_u32(zero)
+    stride := m.local_u32(half_of_group)
+
+    lid_x := m.component(lid, 0)
+    local_index := m.load_u32(lid_x)
+    gid_x := m.component(gid, 0)
+    global_index := m.load_u32(gid_x)
+    wid_x := m.component(wid, 0)
+    group := m.load_u32(wid_x)
+
+    // Load this invocation's element (0 past the end).
+    length := m.array_length(input, 0)
+    inside := m.ult(global_index, length)
+    fetch := m.new_id()
+    fetched := m.new_id()
+    m.selection_merge(fetched)
+    m.branch_if(inside, fetch, fetched)
+    m.label_id(fetch)
+    source := m.element(input, global_index)
+    datum := m.load_u32(source)
+    m.store_u32(loaded, datum)
+    m.branch(fetched)
+    m.label_id(fetched)
+    value := m.load_u32(loaded)
+    slot := m.shared_element(shared, local_index)
+    m.store_u32(slot, value)
+    m.barrier_workgroup()
+
+    // Tree reduction: while stride > 0, lanes below the stride add their partner's value.
+    header := m.new_id()
+    body := m.new_id()
+    next := m.new_id()
+    exit := m.new_id()
+    m.branch(header)
+    m.label_id(header)
+    current := m.load_u32(stride)
+    more := m.ugt(current, zero)
+    m.loop_merge(exit, next)
+    m.branch_if(more, body, exit)
+    m.label_id(body)
+    step := m.load_u32(stride)
+    active := m.ult(local_index, step)
+    add_lane := m.new_id()
+    add_done := m.new_id()
+    m.selection_merge(add_done)
+    m.branch_if(active, add_lane, add_done)
+    m.label_id(add_lane)
+    partner := m.add(local_index, step)
+    own_ptr := m.shared_element(shared, local_index)
+    own := m.load_u32(own_ptr)
+    other_ptr := m.shared_element(shared, partner)
+    other := m.load_u32(other_ptr)
+    total := m.add(own, other)
+    m.store_u32(own_ptr, total)
+    m.branch(add_done)
+    m.label_id(add_done)
+    m.barrier_workgroup()
+    m.branch(next)
+    m.label_id(next)
+    finished_step := m.load_u32(stride)
+    smaller := m.shr(finished_step, one)
+    m.store_u32(stride, smaller)
+    m.branch(header)
+    m.label_id(exit)
+
+    // Lane 0 writes the sum of the workgroup.
+    is_lane_zero := m.eq(local_index, zero)
+    write_sum := m.new_id()
+    written := m.new_id()
+    m.selection_merge(written)
+    m.branch_if(is_lane_zero, write_sum, written)
+    m.label_id(write_sum)
+    head_ptr := m.shared_element(shared, zero)
+    head := m.load_u32(head_ptr)
+    out_ptr := m.element(output, group)
+    m.store_u32(out_ptr, head)
+    m.branch(written)
+    m.label_id(written)
+    m.ret()
+    m.end_function()
+
+    mut interface: Vec<u32> = Vec()
+    interface.push(gid)
+    interface.push(lid)
+    interface.push(wid)
+    m.entry_point(main, interface, 64)
+    return m.finish()
+}
+
+// out[i] = in[64 g + (63 - l)], where g and l are the workgroup and the local index of element i: every element
+// takes the value of its mirror lane. The mirror lane's value is written by another warp, so the read is correct
+// only if the barrier between the store and the read orders them. Needs 64 * workgroups elements.
+// `spin` > 0 makes the lanes 32..63 read `spin` elements before they store, which delays the upper warp so that a
+// missing barrier shows up reliably (the added work does not change the result: it is at most 0 after >> 31).
+pub fun reverse_in_group(spin: u32) -> Vec<u32> {
+    mut m := spirv::Module::new()
+    input := m.storage_buffer(0)
+    output := m.storage_buffer(1)
+    gid := m.global_invocation_id()
+    lid := m.local_invocation_id()
+    shared := m.shared_u32(64)
+    main := m.begin_main()
+
+    zero := m.const_u32(0)
+    one := m.const_u32(1)
+    upper_lanes := m.const_u32(31)
+    limit := m.const_u32(spin)
+    top_bit := m.const_u32(31)
+    last := m.const_u32(63)
+    spin_total := m.local_u32(zero)
+    spin_count := m.local_u32(zero)
+
+    lid_x := m.component(lid, 0)
+    local_index := m.load_u32(lid_x)
+    gid_x := m.component(gid, 0)
+    global_index := m.load_u32(gid_x)
+
+    source := m.element(input, global_index)
+    datum := m.load_u32(source)
+
+    // Optional delay for the upper warp: `spin` reads of the input, summed.
+    upper := m.ugt(local_index, upper_lanes)
+    spin_header := m.new_id()
+    spin_body := m.new_id()
+    spin_next := m.new_id()
+    spin_exit := m.new_id()
+    spun := m.new_id()
+    m.selection_merge(spun)
+    m.branch_if(upper, spin_header, spun)
+    m.label_id(spin_header)
+    counted := m.load_u32(spin_count)
+    keep_going := m.ult(counted, limit)
+    m.loop_merge(spin_exit, spin_next)
+    m.branch_if(keep_going, spin_body, spin_exit)
+    m.label_id(spin_body)
+    read := m.element(input, global_index)
+    read_value := m.load_u32(read)
+    total_before := m.load_u32(spin_total)
+    total_after := m.add(total_before, read_value)
+    m.store_u32(spin_total, total_after)
+    m.branch(spin_next)
+    m.label_id(spin_next)
+    counted_next := m.load_u32(spin_count)
+    counted_more := m.add(counted_next, one)
+    m.store_u32(spin_count, counted_more)
+    m.branch(spin_header)
+    m.label_id(spin_exit)
+    m.branch(spun)
+    m.label_id(spun)
+    delay := m.load_u32(spin_total)
+    no_effect := m.shr(delay, top_bit)
+    result := m.add(datum, no_effect)
+
+    slot := m.shared_element(shared, local_index)
+    m.store_u32(slot, result)
+    m.barrier_workgroup()
+
+    mirror := m.sub(last, local_index)
+    mirror_slot := m.shared_element(shared, mirror)
+    value := m.load_u32(mirror_slot)
+    out_ptr := m.element(output, global_index)
+    m.store_u32(out_ptr, value)
+    m.ret()
+    m.end_function()
+
+    mut interface: Vec<u32> = Vec()
+    interface.push(gid)
+    interface.push(lid)
+    m.entry_point(main, interface, 64)
+    return m.finish()
+}
+
+// out[i] = 2.5 * x[i] + y[i] over f32 buffers: x (binding 0), y (binding 1), out (binding 2). The guard `i < length`
+// makes the last workgroup safe. 2.5 is the constant with bit pattern 0x40200000.
+pub fun saxpy_f32() -> Vec<u32> {
+    mut m := spirv::Module::new()
+    x := m.storage_buffer_f32(0)
+    y := m.storage_buffer_f32(1)
+    out := m.storage_buffer_f32(2)
+    gid := m.global_invocation_id()
+    main := m.begin_main()
+
+    scale := m.const_f32_bits(1075838976)
+    lid_x := m.component(gid, 0)
+    index := m.load_u32(lid_x)
+    length := m.array_length(out, 0)
+    inside := m.ult(index, length)
+
+    body := m.new_id()
+    done := m.new_id()
+    m.selection_merge(done)
+    m.branch_if(inside, body, done)
+    m.label_id(body)
+    x_ptr := m.element_f32(x, index)
+    x_value := m.load_f32(x_ptr)
+    y_ptr := m.element_f32(y, index)
+    y_value := m.load_f32(y_ptr)
+    scaled := m.fmul(x_value, scale)
+    sum := m.fadd(scaled, y_value)
+    out_ptr := m.element_f32(out, index)
+    m.store_f32(out_ptr, sum)
+    m.branch(done)
+    m.label_id(done)
+    m.ret()
+    m.end_function()
+
+    mut interface: Vec<u32> = Vec()
+    interface.push(gid)
+    m.entry_point(main, interface, 64)
+    return m.finish()
+}
