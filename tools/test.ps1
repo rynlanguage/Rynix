@@ -2,6 +2,10 @@ param([string]$Compiler = "ryn", [switch]$Native)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
+    foreach ($unit in @('src/math.ryn','src/procgen.ryn','src/core.ryn','tests/unit_tests.ryn','tests/unit_tests.ryn')) {
+        & $Compiler test $unit
+        if ($LASTEXITCODE -ne 0) { throw "unit tests failed: $unit" }
+    }
     foreach ($example in Get-ChildItem -LiteralPath examples -Directory | Sort-Object Name) {
         & $Compiler check $example.FullName
         if ($LASTEXITCODE -ne 0) { throw "check failed: $($example.Name)" }

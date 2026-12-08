@@ -257,7 +257,7 @@ fun upload_image(context: *Context, source: *texture::TextureData, image: *u8) -
     allocate: MbCommandAllocFn = proc(context, "vkAllocateCommandBuffers") as MbCommandAllocFn
     begin: MbBeginFn = proc(context, "vkBeginCommandBuffer") as MbBeginFn
     end: MbEndFn = proc(context, "vkEndCommandBuffer") as MbEndFn
-    barrier: MbBarrierFn = proc(context, "vkCmdPipelineBarrier") as MbBarrierFn
+    pipeline_barrier: MbBarrierFn = proc(context, "vkCmdPipelineBarrier") as MbBarrierFn
     copy: MbCopyFn = proc(context, "vkCmdCopyBufferToImage") as MbCopyFn
     submit: MbSubmitFn = proc(context, "vkQueueSubmit") as MbSubmitFn
     wait: MbEndFn = proc(context, "vkQueueWaitIdle") as MbEndFn
@@ -300,11 +300,11 @@ fun upload_image(context: *Context, source: *texture::TextureData, image: *u8) -
                 transition.mips = 1
                 transition.layer = 0
                 transition.layers = 1
-                barrier(command, 1, 4096, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
+                pipeline_barrier(command, 1, 4096, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
                 mut region := CopyRegion { offset: 0, row: 0, height: 0, aspect: 1, mip: 0, layer: 0, layers: 1, x: 0, y: 0, z: 0, width: source.width, extent_height: source.height, depth: 1 }
                 copy(command, staging.handle, image, 7, 1, &raw mut region)
                 transition.src = 4096 transition.dst = 32 transition.old = 7 transition.new = 5
-                barrier(command, 4096, 128, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
+                pipeline_barrier(command, 4096, 128, 0, 0, 0 as *u8, 0, 0 as *u8, 1, transition)
                 when end(command) == 0 {
                     submitted_storage := memory::AbiStorage::new(sizeof(Submit))
                     submitted := submitted_storage.pointer as *Submit

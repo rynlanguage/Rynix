@@ -1,0 +1,66 @@
+use std::json
+use std::rng
+use std::sha256
+use std::hex
+use std::base64
+
+bitflags RenderFlags: u32 {
+    DEPTH_TEST = 1 << 0,
+    BLEND = 1 << 1,
+    CULL_BACK = 1 << 2,
+    WIREFRAME = 1 << 3,
+}
+
+struct MaterialSpec {
+    roughness: i32,
+    metallic: i32,
+    double_sided: bool,
+}
+
+static_assert(sizeof(RenderFlags) == 4, "RenderFlags must be 4 bytes")
+static_assert(sizeof(MaterialSpec) == 12, "MaterialSpec must be 12 bytes")
+
+#[test]
+fun test_bitflags_and_struct_spread() {
+    mut flags := RenderFlags::DEPTH_TEST | RenderFlags::CULL_BACK
+    assert(flags.contains(RenderFlags::DEPTH_TEST))
+    assert(!flags.contains(RenderFlags::WIREFRAME))
+    flags = flags | RenderFlags::BLEND
+    assert(flags.bits == (7 as u32))
+
+    base := MaterialSpec { roughness: 80, metallic: 10, double_sided: false }
+    shiny := MaterialSpec { metallic: 95, ..base }
+    assert(shiny.roughness == 80 && shiny.metallic == 95 && !shiny.double_sided)
+}
+
+#[test]
+fun test_json_and_rng() {
+    parsed := json::parse("{\"engine\":\"rynix\",\"version\":3,\"active\":true}")
+    assert(parsed.is_ok())
+    doc := parsed.unwrap()
+    root := doc.root()
+    assert(doc.as_str(doc.get(root, "engine").unwrap()).unwrap() == "rynix")
+    assert(doc.as_i64(doc.get(root, "version").unwrap()).unwrap() == 3)
+    assert(doc.as_bool(doc.get(root, "active").unwrap()).unwrap())
+
+    mut g1 := rng::Rng::new(1337)
+    mut g2 := rng::Rng::new(1337)
+    assert(g1.next_u64() == g2.next_u64())
+    v := g1.range_i32(10, 20)
+    assert(v >= 10 && v <= 20)
+}
+
+#[test]
+fun test_sha256_hex_base64() {
+    digest := sha256::hash_str("rynix")
+    assert(digest.len() == (64 as u64))
+    encoded := base64::encode_str("rynix")
+    assert(encoded == "cnluaXg=")
+    decoded := base64::decode(encoded)
+    assert(decoded.is_ok())
+    assert(decoded.unwrap().len() == (5 as u64))
+    hx := hex::encode_str("AB")
+    assert(hx == "4142")
+    hx_dec := hex::decode(hx)
+    assert(hx_dec.is_ok() && hx_dec.unwrap().len() == (2 as u64))
+}

@@ -129,3 +129,24 @@ fun slab(origin: f32, direction: f32, min: f32, max: f32) -> Slab {
     return Slab { near: math::scalar_min(a, b), far: math::scalar_max(a, b), valid: true }
 }
 
+#[test]
+fun test_aabb_and_sphere_queries() {
+    assert(sizeof(Aabb) == (24 as u64))
+    assert(sizeof(SphereCollider) == (16 as u64))
+    assert(sizeof(Ray) == (24 as u64))
+    a := Aabb::new(math::Vec3::new(0.0, 0.0, 0.0), math::Vec3::new(2.0, 4.0, 6.0))
+    b := Aabb::new(math::Vec3::new(1.0, 2.0, 3.0), math::Vec3::new(5.0, 6.0, 7.0))
+    assert(a.is_valid() && a.intersects(b))
+    c := a.center()
+    assert(c.x == (1.0 as f32) && c.y == (2.0 as f32) && c.z == (3.0 as f32))
+    m := a.merged(b)
+    assert(m.contains(math::Vec3::new(4.5, 5.5, 6.5)))
+    sp := SphereCollider::new(math::Vec3::new(3.0, 2.0, 3.0), 1.5)
+    assert(sp.intersects_aabb(a))
+}
+
+#[test]
+fun test_ray_normalization() {
+    r := Ray::new(math::Vec3::ZERO, math::Vec3::new(0.0, 3.0, 4.0))
+    assert(r.direction.length() > (0.999 as f32) && r.direction.length() < (1.001 as f32))
+}

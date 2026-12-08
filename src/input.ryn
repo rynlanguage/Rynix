@@ -1,1 +1,25 @@
-// Input abstractions are reserved for a later implementation.
+// Ergonomic keyboard & mouse input helpers for Rynix.
+
+use std::keyboard
+use rynix::window
+
+pub fun key(name: str) -> window::KeyCode => window::key_from_name(name)
+
+pub fun down(win: &window::Window, name: str) -> bool => win.input(name)
+
+pub fun pressed(win: &window::Window, name: str) -> bool => win.input_pressed(name)
+
+pub fun released(win: &window::Window, name: str) -> bool => win.input_released(name)
+
+pub fun axis(win: &window::Window, neg: str, pos: str) -> f32 => win.axis(neg, pos)
+
+pub fun mouse_down(win: &window::Window, btn: str) -> bool => win.mouse(btn)
+
+pub fun mouse_pressed(win: &window::Window, btn: str) -> bool => win.mouse_hit(btn)
+
+// Global keyboard shortcut (no window handle needed).
+pub fun input(name: str) -> bool => keyboard::input(name)
+
+pub fun input_pressed(name: str) -> bool => keyboard::input_pressed(name)
+
+pub fun input_released(name: str) -> bool => keyboard::input_released(name)

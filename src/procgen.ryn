@@ -101,3 +101,25 @@ fun floor_i32(value: f32) -> i32 {
 fun smooth(t: f32) -> f32 => t * t * (3.0 - 2.0 * t)
 
 fun lerp(a: f32, b: f32, t: f32) -> f32 => a + (b - a) * t
+
+#[test]
+fun test_random_deterministic() {
+    mut a := Random::new(0)
+    mut b := Random::new(0)
+    assert(a.next_u32() == b.next_u32())
+    u := a.next_unit()
+    assert(u >= (0.0 as f32) && u < (1.0 as f32))
+    r := a.range_i32(10, 20)
+    assert(r >= 10 && r < 20)
+}
+
+#[test]
+fun test_noise_and_terrain_spread() {
+    n := value_noise(1.25, 2.5, 42)
+    assert(n >= (0.0 as f32) && n <= (1.0 as f32))
+    base := Terrain::new(7, 16.0, 12.0)
+    custom := Terrain { octaves: 6, ..base }
+    assert(custom.seed == (7 as u32) && custom.octaves == 6)
+    h := custom.height_at(3.5, -2.0)
+    assert(h >= (0.0 as f32) && h <= (12.0 as f32))
+}

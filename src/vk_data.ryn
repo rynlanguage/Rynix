@@ -1,6 +1,6 @@
 // Generated Vulkan names and shader words. The graphics module owns the device.
 #[repr(C)]
-pub struct VkText { bytes: [u8; 64] }
+pub struct VkText { pub bytes: [u8; 64] }
 
 type VkGetProcFn = extern "C" fun(*u8, *u8) -> *u8
 

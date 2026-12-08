@@ -116,3 +116,17 @@ fun sweep_axis(box: geometry::Aabb, solids: &[geometry::Aabb], axis: i32, amount
     }
     return AxisMove { travel: travel, blocked: blocked }
 }
+
+#[test]
+fun test_character_controller_ground_and_jump() {
+    floor := geometry::Aabb::new(math::Vec3::new(-10.0, -1.0, -10.0), math::Vec3::new(10.0, 0.0, 10.0))
+    solids := [floor]
+    base := CharacterController::new(math::Vec3::new(0.0, 0.1, 0.0), math::Vec3::new(0.8, 1.8, 0.8))
+    mut player := CharacterController { jump_speed: 9.0, ..base }
+    assert(!player.jump())
+    player.step(&solids, 0.1)
+    assert(player.grounded)
+    assert(player.position.y >= (0.0 as f32))
+    assert(player.jump())
+    assert(!player.grounded)
+}

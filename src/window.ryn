@@ -255,6 +255,50 @@ extend MouseButton {
     pub const MIDDLE: MouseButton = MouseButton { code: 4 }
 }
 
+pub fun key_from_name(name: str) -> KeyCode {
+    when name.len() == 1 {
+        b := name.byte_at(0) as u32
+        when b >= 97 && b <= 122 {
+            return KeyCode { code: b - 32 }
+        }
+        when (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+            return KeyCode { code: b }
+        }
+        when b == 32 { return KeyCode::SPACE }
+    }
+    when name == "space" || name == "SPACE" { return KeyCode::SPACE }
+    when name == "enter" || name == "return" || name == "ENTER" { return KeyCode::ENTER }
+    when name == "esc" || name == "escape" || name == "ESC" { return KeyCode::ESCAPE }
+    when name == "tab" || name == "TAB" { return KeyCode::TAB }
+    when name == "backspace" { return KeyCode::BACKSPACE }
+    when name == "left" || name == "LEFT" { return KeyCode::LEFT }
+    when name == "up" || name == "UP" { return KeyCode::UP }
+    when name == "right" || name == "RIGHT" { return KeyCode::RIGHT }
+    when name == "down" || name == "DOWN" { return KeyCode::DOWN }
+    when name == "shift" || name == "SHIFT" { return KeyCode::SHIFT }
+    when name == "ctrl" || name == "control" || name == "CTRL" { return KeyCode::CONTROL }
+    when name == "alt" || name == "ALT" { return KeyCode::ALT }
+    when name == "f1" || name == "F1" { return KeyCode::F1 }
+    when name == "f2" || name == "F2" { return KeyCode::F2 }
+    when name == "f3" || name == "F3" { return KeyCode::F3 }
+    when name == "f4" || name == "F4" { return KeyCode::F4 }
+    when name == "f5" || name == "F5" { return KeyCode::F5 }
+    when name == "f6" || name == "F6" { return KeyCode::F6 }
+    when name == "f7" || name == "F7" { return KeyCode::F7 }
+    when name == "f8" || name == "F8" { return KeyCode::F8 }
+    when name == "f9" || name == "F9" { return KeyCode::F9 }
+    when name == "f10" || name == "F10" { return KeyCode::F10 }
+    when name == "f11" || name == "F11" { return KeyCode::F11 }
+    when name == "f12" || name == "F12" { return KeyCode::F12 }
+    return KeyCode { code: 0 }
+}
+
+pub fun mouse_from_name(name: str) -> MouseButton {
+    when name == "right" || name == "RIGHT" { return MouseButton::RIGHT }
+    when name == "middle" || name == "MIDDLE" { return MouseButton::MIDDLE }
+    return MouseButton::LEFT
+}
+
 #[drop(drop_window)]
 pub struct Window {
     state: *CloseState,
@@ -777,6 +821,20 @@ extend Window {
     pub fun mouse_down(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 0) } return self.is_down(button.code) }
     pub fun mouse_pressed(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 1) } return self.was_hit(button.code) }
     pub fun mouse_released(self, button: MouseButton) -> bool { when !pointer_is_null(self.linux as *u8) { return linux_window::x11_key(self.linux, button.code, 2) } return self.was_lifted(button.code) }
+
+    pub fun input(self, name: str) -> bool => self.key_down(key_from_name(name))
+    pub fun input_pressed(self, name: str) -> bool => self.key_pressed(key_from_name(name))
+    pub fun input_released(self, name: str) -> bool => self.key_released(key_from_name(name))
+
+    pub fun axis(self, neg: str, pos: str) -> f32 {
+        mut v: f32 = 0.0
+        when self.input(neg) { v -= 1.0 }
+        when self.input(pos) { v += 1.0 }
+        return v
+    }
+
+    pub fun mouse(self, btn: str) -> bool => self.mouse_down(mouse_from_name(btn))
+    pub fun mouse_hit(self, btn: str) -> bool => self.mouse_pressed(mouse_from_name(btn))
 
     pub fun mouse_x(self) -> i32 {
         when !pointer_is_null(self.linux as *u8) { return self.linux.mouse_x }

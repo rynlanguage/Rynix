@@ -36,6 +36,8 @@ def main():
     check_all = args.all or supported
     projects = sorted(path.name for path in (ROOT / "examples").iterdir() if path.is_dir()) if check_all else PORTABLE
     try:
+        for unit in ("src/math.ryn", "src/procgen.ryn", "src/core.ryn", "tests/unit_tests.ryn"):
+            run("test", unit)
         for name in projects:
             run("check", f"examples/{name}")
             run("build", f"examples/{name}", "--release")
