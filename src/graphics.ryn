@@ -2380,6 +2380,12 @@ extend Frame {
         when pointer_is_null(self.resources as *u8) { return false }
         return self.draw_geometry(assets::mesh_data(mesh), self.resources.white, camera, center, size, yaw, material)
     }
+    pub fun draw_chunk(self, mesh: &assets::Mesh, camera: three_d::Camera, color: math::Color) -> bool {
+        return self.draw_mesh(mesh, camera, math::Vec3::new(0.0, 0.0, 0.0), math::Vec3::new(1.0, 1.0, 1.0), 0.0, assets::Material::new(color))
+    }
+    pub fun draw_at(self, mesh: &assets::Mesh, camera: three_d::Camera, center: math::Vec3, color: math::Color) -> bool {
+        return self.draw_mesh(mesh, camera, center, math::Vec3::new(1.0, 1.0, 1.0), 0.0, assets::Material::new(color))
+    }
     pub fun draw_mesh_textured(self, mesh: &assets::Mesh, image: &texture::Texture, camera: three_d::Camera, center: math::Vec3, size: math::Vec3, yaw: f32, material: assets::Material) -> bool {
         return self.draw_geometry(assets::mesh_data(mesh), texture::data(image), camera, center, size, yaw, material)
     }
