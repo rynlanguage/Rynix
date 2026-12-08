@@ -3,6 +3,38 @@
 use rynix::assets
 use rynix::math
 
+pub struct Cube {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub size: f32,
+}
+
+extend Cube {
+    pub fun new(x: f32, y: f32, z: f32, size: f32) -> Cube {
+        return Cube { x: x, y: y, z: z, size: size }
+    }
+
+    pub fun at(x: f32, y: f32, z: f32) -> Cube {
+        return Cube { x: x, y: y, z: z, size: 1.0 as f32 }
+    }
+}
+
+pub struct Box3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+    pub h: f32,
+    pub d: f32,
+}
+
+extend Box3 {
+    pub fun new(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> Box3 {
+        return Box3 { x: x, y: y, z: z, w: w, h: h, d: d }
+    }
+}
+
 pub struct ChunkBuilder {
     pub vertices: Vec<assets::Vertex>,
     pub indices: Vec<u32>,
@@ -140,6 +172,14 @@ extend ChunkBuilder {
         self.add_east(x, y, z, size)
     }
 
+    pub fun cube(mut self, c: Cube) {
+        self.add_cube(c.x, c.y, c.z, c.size)
+    }
+
+    pub fun box3(mut self, b: Box3) {
+        self.add_box(b.x, b.y, b.z, b.w, b.h, b.d)
+    }
+
     pub fun add_box(mut self, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
         xw := x + w
         yh := y + h
@@ -258,4 +298,15 @@ extend Chunk {
         }
         return builder.build()
     }
+}
+
+#[test]
+fun test_chunk_builder_cube() {
+    mut c := ChunkBuilder::new()
+    cube := Cube::new(0.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32)
+    c.cube(cube)
+    c.cube(Cube::at(2.0 as f32, 0.0 as f32, 0.0 as f32))
+    assert(c.face_count() == (12 as u32))
+    assert(c.vertex_count() == (48 as u32))
+    assert(c.index_count() == (72 as u32))
 }

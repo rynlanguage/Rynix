@@ -1,0 +1,110 @@
+// AMD Anti-Lag 2.0 (`VK_AMD_anti_lag`) support for Ryn-gpu.
+// Automatically enabled during `vk::open()` when the GPU driver advertises `VK_AMD_anti_lag`.
+// Provides frame-pacing markers (`begin_input` / `end_present`) to minimize input-to-display latency.
+
+use rgpu::vk
+use rgpu::memory
+
+pub const MODE_DRIVER_CONTROL: u32 = 0
+pub const MODE_ON: u32 = 1
+pub const MODE_OFF: u32 = 2
+
+pub const STAGE_INPUT: u32 = 0
+pub const STAGE_PRESENT: u32 = 1
+
+const ANTILAG_TABLE_SLOT: u64 = 46
+type AntiLagFn = extern "C" fun(u64, u64)
+
+pub struct AntiLag2 {
+    pub table: *u8,
+    pub device: u64,
+    pub supported: bool,
+    pub enabled: bool,
+    pub max_fps: u32,
+    pub frame_index: u64,
+}
+
+extend AntiLag2 {
+    pub fun new(table: *u8, device: u64) -> AntiLag2 {
+        mut sup := false
+        when (table as u64) != (0 as u64) && device != (0 as u64) {
+            sup = memory::get64(table as u64, ANTILAG_TABLE_SLOT * (8 as u64)) != (0 as u64)
+        }
+        return AntiLag2 {
+            table: table,
+            device: device,
+            supported: sup,
+            enabled: sup,
+            max_fps: 0,
+            frame_index: 1,
+        }
+    }
+
+    pub fun is_supported(self) -> bool {
+        return self.supported
+    }
+
+    pub fun set_enabled(mut self, enabled: bool) {
+        self.enabled = enabled
+    }
+
+    pub fun set_max_fps(mut self, max_fps: u32) {
+        self.max_fps = max_fps
+    }
+
+    pub fun active_mode(self) -> u32 {
+        when self.enabled {
+            return MODE_ON
+        }
+        return MODE_OFF
+    }
+
+    fun dispatch_stage(self, stage: u32) -> bool {
+        when !self.supported {
+            return false
+        }
+        fn_ptr := memory::get64(self.table as u64, ANTILAG_TABLE_SLOT * (8 as u64)) as *u8
+        pres := memory::alloc(32)
+        memory::put32(pres, 0, 1000476002 as u32)
+        memory::put32(pres, 16, stage)
+        memory::put64(pres, 24, self.frame_index)
+
+        data := memory::alloc(32)
+        memory::put32(data, 0, 1000476001 as u32)
+        memory::put32(data, 16, self.active_mode())
+        memory::put32(data, 20, self.max_fps)
+        memory::put64(data, 24, pres)
+
+        call := fn_ptr as AntiLagFn
+        call(self.device, data)
+        memory::release(data)
+        memory::release(pres)
+        return true
+    }
+
+    // Call immediately before sampling input / building the next frame.
+    pub fun begin_input(self) -> bool {
+        return self.dispatch_stage(STAGE_INPUT)
+    }
+
+    // Call right before presenting / submitting the completed frame; advances frame_index.
+    pub fun end_present(mut self) -> bool {
+        ok := self.dispatch_stage(STAGE_PRESENT)
+        self.frame_index += (1 as u64)
+        return ok
+    }
+}
+
+#[test]
+fun test_anti_lag_2_detection_and_update() {
+    gpu := vk::open()
+    when gpu.ok() {
+        mut al := AntiLag2::new(gpu.table, gpu.device)
+        when al.is_supported() {
+            assert(al.begin_input())
+            assert(al.end_present())
+            assert(al.frame_index == (2 as u64))
+        }
+        assert(gpu.anti_lag_supported() == al.is_supported())
+    }
+}
