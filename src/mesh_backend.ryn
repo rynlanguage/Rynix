@@ -24,7 +24,7 @@ pub struct Context {
     pub getter: *u8, pub device: *u8, pub physical: *u8, pub instance_getter: *u8, pub instance: *u8,
     pub queue: *u8, pub family: u32, pub meshes: *Entry, pub images: *ImageEntry,
     pub set_layout: *u8, pub descriptor_pool: *u8,
-    pub cube: *assets::MeshData, pub plane: *assets::MeshData, pub sphere: *assets::MeshData, pub white: *texture::TextureData,
+    pub cube: *assets::MeshData, pub plane: *assets::MeshData, pub sphere: *assets::MeshData, pub white: *texture::TextureData, pub block_tile: *texture::TextureData,
     pub sun_x: f32, pub sun_y: f32, pub sun_z: f32, pub sun_intensity: f32, pub sun_color: u32,
     pub ambient_r: f32, pub ambient_g: f32, pub ambient_b: f32, pub ambient_intensity: f32,
     // CPU-side fog and point light. Applied to each object's colour before it is sent to the shader.
@@ -185,11 +185,12 @@ pub fun open(getter: *u8, device: *u8, physical: *u8, instance_getter: *u8, inst
     mut pool := 0 as *u8
     when create_pool(device, pool_info, 0 as *u8, &raw mut pool) != 0 { close(context) return 0 as *Context }
     context.descriptor_pool = pool
-    cube := assets::Mesh::cube() plane := assets::Mesh::plane() sphere := assets::Mesh::sphere(32, 16) white := texture::Texture::white()
+    cube := assets::Mesh::cube() plane := assets::Mesh::plane() sphere := assets::Mesh::sphere(32, 16) white := texture::Texture::white() tile := texture::Texture::block_tile()
     context.cube = cube.storage() assets::retain_mesh(context.cube)
     context.plane = plane.storage() assets::retain_mesh(context.plane)
     context.sphere = sphere.storage() assets::retain_mesh(context.sphere)
     context.white = white.storage() texture::retain(context.white)
+    context.block_tile = tile.storage() texture::retain(context.block_tile)
     return context
 }
 pub fun close(context: *Context) {
@@ -209,7 +210,7 @@ pub fun close(context: *Context) {
         texture::release(image.source) memory::release(image as *u8) image = next
     }
     destroy(context, "vkDestroyDescriptorPool", context.descriptor_pool) destroy(context, "vkDestroyDescriptorSetLayout", context.set_layout)
-    assets::release_mesh(context.cube) assets::release_mesh(context.plane) assets::release_mesh(context.sphere) texture::release(context.white)
+    assets::release_mesh(context.cube) assets::release_mesh(context.plane) assets::release_mesh(context.sphere) texture::release(context.white) texture::release(context.block_tile)
     memory::release(context as *u8)
 }
 #[repr(C)]

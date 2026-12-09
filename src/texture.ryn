@@ -100,6 +100,27 @@ extend Texture {
         when !pointer_is_null(pointer as *u8) { pixel := pointer.pixels as *u32 *pixel = 4294967295 }
         return Texture { data: pointer }
     }
+    pub fun block_tile() -> Texture {
+        pointer := allocate(16, 16)
+        when !pointer_is_null(pointer as *u8) {
+            mut y: u32 = 0
+            while y < 16 {
+                mut x: u32 = 0
+                while x < 16 {
+                    mut v: u32 = 248 - ((x * 7 + y * 13) % 5) * 4
+                    when x == 0 || y == 0 || x == 15 || y == 15 {
+                        v = 192
+                    }
+                    px := (255 << 24) | (v << 16) | (v << 8) | v
+                    out := ((pointer.pixels as u64) + (((y * 16 + x) * 4) as u64)) as *u32
+                    *out = px
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        return Texture { data: pointer }
+    }
     pub fun is_ready(self) -> bool => !pointer_is_null(self.data as *u8)
     pub fun width(self) -> u32 { when !self.is_ready() { return 0 } return self.data.width }
     pub fun height(self) -> u32 { when !self.is_ready() { return 0 } return self.data.height }
