@@ -1,5 +1,5 @@
 name: rynix
-version: 0.3.11
+version: 0.3.12
 owner: v3nn7
 dependencies:
   rgpu: 0.2.2

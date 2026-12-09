@@ -2393,6 +2393,9 @@ extend Frame {
     pub fun draw_model(self, value: &model::Model, camera: three_d::Camera, center: math::Vec3, size: math::Vec3, yaw: f32) -> bool {
         return self.draw_geometry(model::geometry(value), model::image(value), camera, center, size, yaw, model::material(value))
     }
+    pub fun draw_model_at(self, value: &model::Model, camera: three_d::Camera, center: math::Vec3) -> bool {
+        return self.draw_model(value, camera, center, math::Vec3::new(1.0, 1.0, 1.0), 0.0)
+    }
     pub fun draw_cube(self, camera: three_d::Camera, center: math::Vec3, size: math::Vec3, yaw: f32) {
         self.draw_cube_color(camera, center, size, yaw, math::Color::WHITE)
     }

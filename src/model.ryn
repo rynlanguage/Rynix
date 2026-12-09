@@ -1,4 +1,5 @@
-// glTF 2.0 / GLB: first mesh, first triangle primitive, local coordinates, one material.
+// 3D Model loader for Rynix: Wavefront OBJ (.obj) and glTF 2.0 / GLB (.gltf, .glb) with multi-mesh/primitive merging.
+use std::fs
 use rynix::assets
 use rynix::texture
 use rynix::file_data
@@ -51,7 +52,205 @@ extend Model {
     pub fun is_ready(self) -> bool => !pointer_is_null(self.geometry as *u8) && !pointer_is_null(self.image as *u8)
     pub fun vertex_count(self) -> u32 { when !self.is_ready() { return 0 } return self.geometry.vertex_count }
     pub fun index_count(self) -> u32 { when !self.is_ready() { return 0 } return self.geometry.index_count }
+    pub fun load_obj_text(source: String, tex: &texture::Texture) -> Model {
+        mut pos_list := Vec<math::Vec3>()
+        mut uv_list := Vec<math::Vec2>()
+        mut norm_list := Vec<math::Vec3>()
+        mut out_verts := Vec<assets::Vertex>()
+        mut out_inds := Vec<u32>()
+        mut has_normals := false
+
+        lines := source.split("\n")
+        mut li: u64 = 0
+        while li < lines.len() {
+            line := lines[li].trim()
+            when !line.is_empty() && !line.starts_with("#") {
+                tokens := line.split(" ")
+                mut clean := Vec<String>()
+                mut ti: u64 = 0
+                while ti < tokens.len() {
+                    tok := tokens[ti].trim()
+                    when !tok.is_empty() {
+                        clean.push(tok)
+                    }
+                    ti += 1
+                }
+                when clean.len() > (0 as u64) {
+                    tag := clean[0]
+                    when tag == "v" && clean.len() >= (4 as u64) {
+                        px := clean[1].try_to_f64()
+                        py := clean[2].try_to_f64()
+                        pz := clean[3].try_to_f64()
+                        when px.is_some() && py.is_some() && pz.is_some() {
+                            pos_list.push(math::Vec3::new(px.unwrap() as f32, py.unwrap() as f32, pz.unwrap() as f32))
+                        }
+                    } else when tag == "vt" && clean.len() >= (3 as u64) {
+                        u := clean[1].try_to_f64()
+                        v := clean[2].try_to_f64()
+                        when u.is_some() && v.is_some() {
+                            uv_list.push(math::Vec2::new(u.unwrap() as f32, (1.0 as f32) - (v.unwrap() as f32)))
+                        }
+                    } else when tag == "vn" && clean.len() >= (4 as u64) {
+                        nx := clean[1].try_to_f64()
+                        ny := clean[2].try_to_f64()
+                        nz := clean[3].try_to_f64()
+                        when nx.is_some() && ny.is_some() && nz.is_some() {
+                            norm_list.push(math::Vec3::new(nx.unwrap() as f32, ny.unwrap() as f32, nz.unwrap() as f32).normalized())
+                        }
+                    } else when tag == "f" && clean.len() >= (4 as u64) {
+                        mut face_verts := Vec<u32>()
+                        mut fi: u64 = 1
+                        while fi < clean.len() {
+                            parts := clean[fi].split("/")
+                            mut p_idx: i32 = 0
+                            when parts.len() >= (1 as u64) {
+                                parsed := parts[0].try_to_i32()
+                                when parsed.is_some() { p_idx = parsed.unwrap() }
+                            }
+                            mut real_p: i32 = when p_idx < 0 { (pos_list.len() as i32) + p_idx } else { p_idx - 1 }
+                            mut vp := math::Vec3::ZERO
+                            when real_p >= 0 && (real_p as u64) < pos_list.len() {
+                                vp = pos_list[real_p as u64]
+                            }
+
+                            mut vt := math::Vec2::new(0.0, 0.0)
+                            when parts.len() >= (2 as u64) && !parts[1].is_empty() {
+                                parsed := parts[1].try_to_i32()
+                                when parsed.is_some() {
+                                    t_idx := parsed.unwrap()
+                                    real_t := when t_idx < 0 { (uv_list.len() as i32) + t_idx } else { t_idx - 1 }
+                                    when real_t >= 0 && (real_t as u64) < uv_list.len() {
+                                        vt = uv_list[real_t as u64]
+                                    }
+                                }
+                            }
+
+                            mut vn := math::Vec3::ZERO
+                            when parts.len() >= (3 as u64) && !parts[2].is_empty() {
+                                parsed := parts[2].try_to_i32()
+                                when parsed.is_some() {
+                                    n_idx := parsed.unwrap()
+                                    real_n := when n_idx < 0 { (norm_list.len() as i32) + n_idx } else { n_idx - 1 }
+                                    when real_n >= 0 && (real_n as u64) < norm_list.len() {
+                                        vn = norm_list[real_n as u64]
+                                        has_normals = true
+                                    }
+                                }
+                            }
+
+                            vid := out_verts.len() as u32
+                            out_verts.push(assets::Vertex::new(vp, vn, vt))
+                            face_verts.push(vid)
+                            fi += 1
+                        }
+                        mut tri: u64 = 1
+                        while tri + (1 as u64) < face_verts.len() {
+                            out_inds.push(face_verts[0])
+                            out_inds.push(face_verts[tri])
+                            out_inds.push(face_verts[tri + 1])
+                            tri += 1
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+
+        vcount := out_verts.len() as u32
+        icount := out_inds.len() as u32
+        when vcount == 0 || icount == 0 {
+            return empty()
+        }
+        geometry := assets::make_mesh(vcount, icount)
+        when pointer_is_null(geometry as *u8) { return empty() }
+
+        mut vi: u32 = 0
+        while vi < vcount {
+            v := out_verts[vi as u64]
+            ptr := assets::vertex_pointer(geometry, vi)
+            *ptr = assets::Vertex::new(math::Vec3::new(v.x, v.y, v.z), math::Vec3::new(v.nx, v.ny, v.nz), math::Vec2::new(v.u, v.v))
+            vi += 1
+        }
+        mut ii: u32 = 0
+        while ii < icount {
+            ptr := assets::index_pointer(geometry, ii)
+            *ptr = out_inds[ii as u64]
+            ii += 1
+        }
+
+        when !has_normals {
+            ii = 0
+            while ii < icount {
+                ai := assets::index_pointer(geometry, ii)
+                bi := assets::index_pointer(geometry, ii + 1)
+                ci := assets::index_pointer(geometry, ii + 2)
+                a := assets::vertex_pointer(geometry, *ai)
+                b := assets::vertex_pointer(geometry, *bi)
+                c := assets::vertex_pointer(geometry, *ci)
+                pa := math::Vec3::new(a.x, a.y, a.z)
+                pb := math::Vec3::new(b.x, b.y, b.z)
+                pc := math::Vec3::new(c.x, c.y, c.z)
+                n := pb.sub(pa).cross(pc.sub(pa))
+                a.nx += n.x a.ny += n.y a.nz += n.z
+                b.nx += n.x b.ny += n.y b.nz += n.z
+                c.nx += n.x c.ny += n.y c.nz += n.z
+                ii += 3
+            }
+            vi = 0
+            while vi < vcount {
+                v := assets::vertex_pointer(geometry, vi)
+                n := math::Vec3::new(v.nx, v.ny, v.nz).normalized()
+                v.nx = n.x v.ny = n.y v.nz = n.z
+                vi += 1
+            }
+        }
+
+        img_ptr := texture::data(tex)
+        mut final_img := img_ptr
+        when pointer_is_null(final_img as *u8) {
+            w := texture::Texture::white()
+            final_img = w.storage()
+            texture::retain(final_img)
+        } else {
+            texture::retain(final_img)
+        }
+        return Model { geometry: geometry, image: final_img, color: 4294967295, metallic: 0.0, roughness: 1.0 }
+    }
+
+    pub fun load_obj_textured(obj_path: str, texture_path: str) -> Model {
+        when !fs::is_file(obj_path) { return empty() }
+        src := fs::read_file(obj_path)
+        tex := texture::Texture::load(texture_path)
+        return Model::load_obj_text(src, &tex)
+    }
+
+    pub fun load_obj(path: str) -> Model {
+        when !fs::is_file(path) { return empty() }
+        src := fs::read_file(path)
+        tex := texture::Texture::white()
+        return Model::load_obj_text(src, &tex)
+    }
+
+    pub fun from_mesh(mesh: &assets::Mesh, color: math::Color) -> Model {
+        data := assets::mesh_data(mesh)
+        when pointer_is_null(data as *u8) { return empty() }
+        assets::retain_mesh(data)
+        tex := texture::Texture::white()
+        img := tex.storage()
+        texture::retain(img)
+        c := (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+        return Model { geometry: data, image: img, color: c, metallic: 0.0, roughness: 1.0 }
+    }
+
+    pub fun set_color(mut self, color: math::Color) {
+        self.color = (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+    }
+
     pub fun load(path: str) -> Model {
+        p_str := String(path)
+        when p_str.ends_with(".obj") || p_str.ends_with(".OBJ") {
+            return Model::load_obj(path)
+        }
         file := file_data::read(path)
         when file.length == 0 { return empty() }
         mut json_pointer := file.data mut json_length := file.length mut binary := 0 as *u8 mut binary_length: u64 = 0
@@ -80,49 +279,98 @@ extend Model {
             binary = external.data binary_length = external.length
         }
         when pointer_is_null(binary) || (json.integer(json.member(buffer_node, "byteLength"), 4294967295) as u64) > binary_length { return empty() }
-        mesh_node := json.item(json.member(0, "meshes"), 0)
-        primitive := json.item(json.member(mesh_node, "primitives"), 0)
-        when primitive == 4294967295 || json.integer(json.member(primitive, "mode"), 4) != 4 { return empty() }
-        attributes := json.member(primitive, "attributes")
-        positions := accessor(&json, json.integer(json.member(attributes, "POSITION"), 4294967295), binary_length, 3)
-        normals := accessor(&json, json.integer(json.member(attributes, "NORMAL"), 4294967295), binary_length, 3)
-        uv := accessor(&json, json.integer(json.member(attributes, "TEXCOORD_0"), 4294967295), binary_length, 2)
-        index_node := json.member(primitive, "indices")
-        indices := accessor(&json, json.integer(index_node, 4294967295), binary_length, 1)
-        when !positions.valid || positions.count > 1048576 { return empty() }
-        when json.member(attributes, "NORMAL") != 4294967295 && !normals.valid { return empty() }
-        when json.member(attributes, "TEXCOORD_0") != 4294967295 && !uv.valid { return empty() }
-        when normals.valid && normals.count != positions.count { return empty() }
-        when uv.valid && uv.count != positions.count { return empty() }
-        when index_node != 4294967295 && !indices.valid { return empty() }
-        when indices.valid && indices.component == 5126 { return empty() }
-        mut index_count := positions.count when indices.valid { index_count = indices.count }
-        when index_count % 3 != 0 { return empty() }
-        geometry := assets::make_mesh(positions.count, index_count)
-        when pointer_is_null(geometry as *u8) { return empty() }
-        mut i: u32 = 0
-        while i < positions.count {
-            position := vec3_at(binary, positions.offset + (i as u64) * positions.stride)
-            mut normal := math::Vec3::ZERO mut texcoord := math::Vec2::new(0.0, 0.0)
-            when normals.valid { normal = vec3_at(binary, normals.offset + (i as u64) * normals.stride).normalized() }
-            when uv.valid { offset := uv.offset + (i as u64) * uv.stride texcoord = math::Vec2::new(float_at(binary, offset), float_at(binary, offset + 4)) }
-            out := assets::vertex_pointer(geometry, i) *out = assets::Vertex::new(position, normal, texcoord) i += 1
-        }
-        i = 0
-        while i < index_count {
-            mut value := i
-            when indices.valid {
-                offset := indices.offset + (i as u64) * indices.stride
-                when indices.component == 5121 { value = file_data::byte(binary, offset) as u32 }
-                else when indices.component == 5123 { value = (file_data::byte(binary, offset) as u32) | ((file_data::byte(binary, offset + 1) as u32) << 8) }
-                else { value = u32_at(binary, offset) }
+        meshes_arr := json.member(0, "meshes")
+        mut total_verts: u32 = 0
+        mut total_inds: u32 = 0
+        mut first_primitive: u32 = 4294967295
+        mut mi: u32 = 0
+        loop {
+            m_node := json.item(meshes_arr, mi)
+            when m_node == 4294967295 { break }
+            prims_arr := json.member(m_node, "primitives")
+            mut pi: u32 = 0
+            loop {
+                prim := json.item(prims_arr, pi)
+                when prim == 4294967295 { break }
+                when json.integer(json.member(prim, "mode"), 4) == 4 {
+                    attrs := json.member(prim, "attributes")
+                    pos := accessor(&json, json.integer(json.member(attrs, "POSITION"), 4294967295), binary_length, 3)
+                    when pos.valid && pos.count > 0 {
+                        in_node := json.member(prim, "indices")
+                        inds := accessor(&json, json.integer(in_node, 4294967295), binary_length, 1)
+                        ic := when inds.valid { inds.count } else { pos.count }
+                        when ic % 3 == 0 {
+                            when first_primitive == 4294967295 { first_primitive = prim }
+                            total_verts += pos.count
+                            total_inds += ic
+                        }
+                    }
+                }
+                pi += 1
             }
-            when value >= positions.count { assets::release_mesh(geometry) return empty() }
-            out := assets::index_pointer(geometry, i) *out = value i += 1
+            mi += 1
         }
-        when !normals.valid {
-            i = 0
-            while i < index_count {
+        when first_primitive == 4294967295 || total_verts == 0 || total_verts > 1048576 || total_inds == 0 { return empty() }
+        geometry := assets::make_mesh(total_verts, total_inds)
+        when pointer_is_null(geometry as *u8) { return empty() }
+
+        mut v_cursor: u32 = 0
+        mut i_cursor: u32 = 0
+        mut any_missing_normals := false
+        mi = 0
+        loop {
+            m_node := json.item(meshes_arr, mi)
+            when m_node == 4294967295 { break }
+            prims_arr := json.member(m_node, "primitives")
+            mut pi: u32 = 0
+            loop {
+                prim := json.item(prims_arr, pi)
+                when prim == 4294967295 { break }
+                when json.integer(json.member(prim, "mode"), 4) == 4 {
+                    attrs := json.member(prim, "attributes")
+                    pos := accessor(&json, json.integer(json.member(attrs, "POSITION"), 4294967295), binary_length, 3)
+                    norm := accessor(&json, json.integer(json.member(attrs, "NORMAL"), 4294967295), binary_length, 3)
+                    uv := accessor(&json, json.integer(json.member(attrs, "TEXCOORD_0"), 4294967295), binary_length, 2)
+                    in_node := json.member(prim, "indices")
+                    inds := accessor(&json, json.integer(in_node, 4294967295), binary_length, 1)
+                    ic := when inds.valid { inds.count } else { pos.count }
+                    when pos.valid && pos.count > 0 && ic % 3 == 0 {
+                        when !norm.valid { any_missing_normals = true }
+                        mut i: u32 = 0
+                        while i < pos.count {
+                            position := vec3_at(binary, pos.offset + (i as u64) * pos.stride)
+                            mut normal := math::Vec3::ZERO mut texcoord := math::Vec2::new(0.0, 0.0)
+                            when norm.valid && norm.count == pos.count { normal = vec3_at(binary, norm.offset + (i as u64) * norm.stride).normalized() }
+                            when uv.valid && uv.count == pos.count { offset := uv.offset + (i as u64) * uv.stride texcoord = math::Vec2::new(float_at(binary, offset), float_at(binary, offset + 4)) }
+                            out := assets::vertex_pointer(geometry, v_cursor + i)
+                            *out = assets::Vertex::new(position, normal, texcoord)
+                            i += 1
+                        }
+                        i = 0
+                        while i < ic {
+                            mut value := i
+                            when inds.valid {
+                                offset := inds.offset + (i as u64) * inds.stride
+                                when inds.component == 5121 { value = file_data::byte(binary, offset) as u32 }
+                                else when inds.component == 5123 { value = (file_data::byte(binary, offset) as u32) | ((file_data::byte(binary, offset + 1) as u32) << 8) }
+                                else { value = u32_at(binary, offset) }
+                            }
+                            when value >= pos.count { assets::release_mesh(geometry) return empty() }
+                            out := assets::index_pointer(geometry, i_cursor + i)
+                            *out = v_cursor + value
+                            i += 1
+                        }
+                        v_cursor += pos.count
+                        i_cursor += ic
+                    }
+                }
+                pi += 1
+            }
+            mi += 1
+        }
+        when any_missing_normals {
+            mut i: u32 = 0
+            while i < total_inds {
                 ai := assets::index_pointer(geometry, i) bi := assets::index_pointer(geometry, i + 1) ci := assets::index_pointer(geometry, i + 2)
                 a := assets::vertex_pointer(geometry, *ai) b := assets::vertex_pointer(geometry, *bi) c := assets::vertex_pointer(geometry, *ci)
                 pa := math::Vec3::new(a.x, a.y, a.z) pb := math::Vec3::new(b.x, b.y, b.z) pc := math::Vec3::new(c.x, c.y, c.z)
@@ -131,8 +379,9 @@ extend Model {
                 i += 3
             }
             i = 0
-            while i < positions.count { vertex := assets::vertex_pointer(geometry, i) normal := math::Vec3::new(vertex.nx, vertex.ny, vertex.nz).normalized() vertex.nx = normal.x vertex.ny = normal.y vertex.nz = normal.z i += 1 }
+            while i < total_verts { vertex := assets::vertex_pointer(geometry, i) normal := math::Vec3::new(vertex.nx, vertex.ny, vertex.nz).normalized() vertex.nx = normal.x vertex.ny = normal.y vertex.nz = normal.z i += 1 }
         }
+        primitive := first_primitive
         material_node := json.item(json.member(0, "materials"), json.integer(json.member(primitive, "material"), 4294967295))
         pbr := json.member(material_node, "pbrMetallicRoughness")
         factor := json.member(pbr, "baseColorFactor")
@@ -157,4 +406,30 @@ extend Model {
         source := image.storage() texture::retain(source)
         return Model { geometry: geometry, image: source, color: color, metallic: math::clamp_value(json.number(json.member(pbr, "metallicFactor"), 1.0) as f32, 0.0, 1.0), roughness: math::clamp_value(json.number(json.member(pbr, "roughnessFactor"), 1.0) as f32, 0.0, 1.0) }
     }
+}
+
+#[test]
+fun test_obj_loader_and_from_mesh() {
+    obj := String("
+# simple quad
+v 0.0 0.0 0.0
+v 1.0 0.0 0.0
+v 1.0 1.0 0.0
+v 0.0 1.0 0.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+f 1/1 2/2 3/3 4/4
+")
+    tex := texture::Texture::white()
+    mdl := Model::load_obj_text(obj, &tex)
+    assert(mdl.is_ready())
+    assert(mdl.vertex_count() == (4 as u32))
+    assert(mdl.index_count() == (6 as u32))
+
+    cube := assets::Mesh::cube()
+    m2 := Model::from_mesh(&cube, math::Color::rgb(90, 190, 80))
+    assert(m2.is_ready())
+    assert(m2.vertex_count() == (24 as u32))
 }
