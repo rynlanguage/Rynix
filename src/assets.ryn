@@ -49,7 +49,16 @@ extend Mesh {
         data := make_mesh(vertices.len() as u32, indices.len() as u32)
         when pointer_is_null(data as *u8) { return Mesh { data: data } }
         mut index: u32 = 0
-        while index < data.vertex_count { out := vertex_pointer(data, index) *out = vertices[index as u64] index += 1 }
+        while index < data.vertex_count {
+            v := vertices[index as u64]
+            out := vertex_pointer(data, index)
+            *out = Vertex::new(
+                math::Vec3::new(v.x, v.y, v.z),
+                math::Vec3::new(v.nx, v.ny, v.nz),
+                math::Vec2::new(v.u, v.v)
+            )
+            index += 1
+        }
         index = 0
         while index < data.index_count {
             value := indices[index as u64]

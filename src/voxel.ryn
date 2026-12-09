@@ -226,7 +226,28 @@ extend ChunkBuilder {
     }
 
     pub fun build(self) -> assets::Mesh {
-        return assets::Mesh::new(self.vertices.as_slice(), self.indices.as_slice())
+        vcount := self.vertices.len() as u32
+        icount := self.indices.len() as u32
+        data := assets::make_mesh(vcount, icount)
+        when pointer_is_null(data as *u8) { return assets::own_mesh(data) }
+        mut i: u32 = 0
+        while i < vcount {
+            v := self.vertices[i as u64]
+            ptr := assets::vertex_pointer(data, i)
+            *ptr = assets::Vertex::new(
+                math::Vec3::new(v.x, v.y, v.z),
+                math::Vec3::new(v.nx, v.ny, v.nz),
+                math::Vec2::new(v.u, v.v)
+            )
+            i += 1
+        }
+        i = 0
+        while i < icount {
+            ptr := assets::index_pointer(data, i)
+            *ptr = self.indices[i as u64]
+            i += 1
+        }
+        return assets::own_mesh(data)
     }
 }
 
@@ -334,4 +355,8 @@ fun test_chunk_builder_cube() {
     chunk.set(8, 3, 8, 1 as u8)
     m := chunk.mesh()
     assert(!pointer_is_null(assets::mesh_data(&m) as *u8))
+    v4 := m.vertex(4 as u32)
+    assert(v4.x != (0.0 as f32) || v4.y != (0.0 as f32) || v4.z != (0.0 as f32))
+    vlast := m.vertex(m.vertex_count() - (1 as u32))
+    assert(vlast.x > (0.0 as f32) || vlast.y > (0.0 as f32) || vlast.z > (0.0 as f32))
 }
