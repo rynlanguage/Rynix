@@ -2414,7 +2414,7 @@ extend Frame {
         return self.draw_geometry(self.resources.sphere, self.resources.white, camera, center, math::Vec3::new(radius, radius, radius), 0.0, assets::Material::new(color))
     }
 
-    pub fun draw_line(self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: math::Color) {
+    pub fun draw_line(self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Color) {
         when self.width == 0 || self.height == 0 { return }
         mut t := thickness
         when t < (1.0 as f32) { t = 1.0 }
@@ -2462,7 +2462,7 @@ extend Frame {
         when p0.is_none() || p1.is_none() { return false }
         a := p0.unwrap()
         b := p1.unwrap()
-        self.draw_line(a.x, a.y, b.x, b.y, thickness, color)
+        self.draw_line(a.x, a.y, b.x, b.y, thickness, Color::rgba(color.r, color.g, color.b, color.a))
         return true
     }
 
