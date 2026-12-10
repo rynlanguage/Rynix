@@ -36,7 +36,7 @@ extend Vec2 {
         magnitude := self.length()
         return self.div(magnitude)
     }
-    pub fun try_normalized(self) -> Option<Vec2> {
+    pub fun try_normalized(self) -> Option<math::Vec2> {
         magnitude := self.length()
         when !(magnitude > (0.0 as f32)) { return Option::None }
         return Option::Some(self.div(magnitude))
@@ -94,7 +94,7 @@ extend Vec3 {
         pitch_cos := math::cos(pitch as f64) as f32
         return Vec3::new(yaw_sin * pitch_cos, pitch_sin, yaw_cos * pitch_cos)
     }
-    pub fun try_normalized(self) -> Option<Vec3> {
+    pub fun try_normalized(self) -> Option<math::Vec3> {
         length := self.length()
         when !(length > (0.0 as f32)) {
             return Option::None
