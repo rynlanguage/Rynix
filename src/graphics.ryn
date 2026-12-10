@@ -2258,7 +2258,7 @@ extend Frame {
     // Height of this frame in pixels. An inert frame reports 0.
     pub fun height(self) -> u32 => self.height
 
-    fun draw_shape(self, x: f32, y: f32, w: f32, h: f32, color: Color, radius: f32, mode: f32) {
+    fun draw_shape(self, x: f32, y: f32, w: f32, h: f32, color: math::Color, radius: f32, mode: f32) {
         when pointer_is_null(self.command) || pointer_is_null(self.push_constants) || pointer_is_null(self.draw_cmd) { return }
         when pointer_is_null(self.layout) || pointer_is_null(self.pipeline) || pointer_is_null(self.bind_pipeline) { return }
         when w <= 0.0 || h <= 0.0 { return }
@@ -2284,17 +2284,17 @@ extend Frame {
         draw(self.command, 6, 1, 0, 0)
     }
 
-    pub fun clear(self, color: Color) {
+    pub fun clear(self, color: math::Color) {
         when self.width == 0 || self.height == 0 { return }
         self.draw_shape(0.0, 0.0, self.width as f32, self.height as f32, color, 0.0, 0.0)
     }
 
-    pub fun fill_rect(self, x: i32, y: i32, width: i32, height: i32, color: Color) {
+    pub fun fill_rect(self, x: i32, y: i32, width: i32, height: i32, color: math::Color) {
         when width <= 0 || height <= 0 { return }
         self.draw_shape(x as f32, y as f32, width as f32, height as f32, color, 0.0, 0.0)
     }
 
-    pub fun fill_circle(self, x: i32, y: i32, radius: i32, color: Color) {
+    pub fun fill_circle(self, x: i32, y: i32, radius: i32, color: math::Color) {
         when radius <= 0 { return }
         self.draw_shape(
             (x - radius) as f32,
@@ -2309,7 +2309,7 @@ extend Frame {
 
     // Draws ASCII text with the built-in 5x7 font as filled rectangles. (x, y) is the top-left pixel;
     // scale is the size of one font pixel. Nothing is drawn for scale <= 0.
-    pub fun draw_text(self, x: i32, y: i32, label: str, scale: i32, color: Color) {
+    pub fun draw_text(self, x: i32, y: i32, label: str, scale: i32, color: math::Color) {
         when scale <= 0 { return }
         font := text::rows()
         mut pen := x
@@ -2414,7 +2414,7 @@ extend Frame {
         return self.draw_geometry(self.resources.sphere, self.resources.white, camera, center, math::Vec3::new(radius, radius, radius), 0.0, assets::Material::new(color))
     }
 
-    pub fun draw_line(self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Color) {
+    pub fun draw_line(self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: math::Color) {
         when self.width == 0 || self.height == 0 { return }
         mut t := thickness
         when t < (1.0 as f32) { t = 1.0 }
@@ -2462,7 +2462,7 @@ extend Frame {
         when p0.is_none() || p1.is_none() { return false }
         a := p0.unwrap()
         b := p1.unwrap()
-        self.draw_line(a.x, a.y, b.x, b.y, thickness, Color::rgba(color.r, color.g, color.b, color.a))
+        self.draw_line(a.x, a.y, b.x, b.y, thickness, color)
         return true
     }
 
