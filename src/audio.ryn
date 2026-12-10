@@ -72,6 +72,30 @@ extend Sound {
         return Sound { samples: samples, rate: rate }
     }
 
+    pub fun from_samples(samples: Vec<i32>) -> Sound {
+        mut out := Vec<i16>()
+        mut hi_res := false
+        mut i: u64 = 0
+        while i < samples.len() {
+            v := samples[i]
+            when v > 32767 || v < -32768 {
+                hi_res = true
+                break
+            }
+            i += 1
+        }
+        i = 0
+        while i < samples.len() {
+            mut v := samples[i]
+            when hi_res { v = v / 65536 }
+            when v > 32767 { v = 32767 }
+            when v < -32768 { v = -32768 }
+            out.push(v as i16)
+            i += 1
+        }
+        return Sound { samples: out, rate: default_rate() }
+    }
+
     pub fun sample_count(self) -> u64 => self.samples.len()
     // Sample at index, or 0 when index is past the end.
     pub fun sample(self, index: u64) -> i16 {
