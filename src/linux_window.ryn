@@ -30,12 +30,14 @@ type XlibWarpFn = extern "C" fun(*u8, u64, u64, i32, i32, u32, u32, i32, i32) ->
 type XlibBitmapFn = extern "C" fun(*u8, u64, *u8, u32, u32) -> u64
 type XlibCursorFn = extern "C" fun(*u8, u64, u64, *XColor, *XColor, u32, u32) -> u64
 type XlibRepeatFn = extern "C" fun(*u8, i32, *i32) -> i32
+type X11RedrawFn = extern "C" fun(*u8)
 #[repr(C)]
 pub struct LinuxWindowState {
     pub library: *u8, pub display: *u8, pub window: u64,
-    pub width: u32, pub height: u32, pub mapped: bool, pub closed: bool,
+    pub width: u32, pub height: u32, pub mapped: bool, pub closed: bool, pub resized: bool, pub fullscreen: bool,
+    pub on_redraw: *u8, pub redraw_ctx: *u8,
     pub captured: bool, pub cursor: u64, pub delete_atom: u64, pub modifiers: u32,
-    pub dx: i32, pub dy: i32, pub mouse_x: i32, pub mouse_y: i32,
+    pub dx: i32, pub dy: i32, pub wheel: i32, pub mouse_x: i32, pub mouse_y: i32,
     pub now0: u64,
     pub now1: u64,
     pub now2: u64,
@@ -182,7 +184,8 @@ pub fun x11_focused(state: *LinuxWindowState) -> bool {
 }
 pub fun x11_poll(state: *LinuxWindowState, timeout: u32) -> bool {
     when state.closed { return false }
-    state.dx = 0 state.dy = 0
+    state.dx = 0 state.dy = 0 state.wheel = 0
+    state.resized = false
     state.hit0 = 0 state.lift0 = 0
     state.hit1 = 0 state.lift1 = 0
     state.hit2 = 0 state.lift2 = 0
@@ -226,6 +229,8 @@ pub fun x11_poll(state: *LinuxWindowState, timeout: u32) -> bool {
             when button == 1 { code = 1 }
             when button == 3 { code = 2 }
             when button == 2 { code = 4 }
+            when kind == 4 && button == 4 { state.wheel += 1 }
+            when kind == 4 && button == 5 { state.wheel -= 1 }
             change(state, code, kind == 4)
         }
         when kind == 6 {
@@ -245,7 +250,19 @@ pub fun x11_poll(state: *LinuxWindowState, timeout: u32) -> bool {
         when kind == 17 { state.window = 0 state.closed = true state.mapped = false }
         when kind == 18 { state.mapped = false }
         when kind == 19 { state.mapped = true }
-        when kind == 22 { state.width = x11_event_u32(&raw mut event, 56) state.height = x11_event_u32(&raw mut event, 60) }
+        when kind == 22 {
+            nw := x11_event_u32(&raw mut event, 56)
+            nh := x11_event_u32(&raw mut event, 60)
+            when nw != state.width || nh != state.height {
+                state.width = nw
+                state.height = nh
+                state.resized = true
+                when !pointer_is_null(state.on_redraw) && nw > (0 as u32) && nh > (0 as u32) {
+                    redraw: X11RedrawFn = state.on_redraw as X11RedrawFn
+                    redraw(state.redraw_ctx)
+                }
+            }
+        }
         when kind == 33 && x11_event_u64(&raw mut event, 56) == state.delete_atom { x11_close(state) }
     }
     when state.captured { recenter(state) }
@@ -328,5 +345,10 @@ pub fun x11_set_title(state: *LinuxWindowState, title: str) -> bool {
     length := String(title).len()
     property(state.display, state.window, name, utf8, 8, 0, label, length as i32)
     memory::release(label)
+    return true
+}
+pub fun x11_set_fullscreen(state: *LinuxWindowState, enabled: bool) -> bool {
+    when state.closed || state.window == 0 { return false }
+    state.fullscreen = enabled
     return true
 }

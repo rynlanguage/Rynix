@@ -7,7 +7,9 @@ pub struct Clock {
     started: f64,
     last: f64,
     delta: f32,
+    smoothed: f32,
     frames: u32,
+    total_frames: u64,
     fps_window: f64,
     fps: f32,
 }
@@ -15,7 +17,7 @@ pub struct Clock {
 extend Clock {
     pub fun start() -> Clock {
         now := time::monotonic()
-        return Clock { started: now, last: now, delta: 0.0, frames: 0, fps_window: now, fps: 0.0 }
+        return Clock { started: now, last: now, delta: 0.0, smoothed: 0.0, frames: 0, total_frames: 0, fps_window: now, fps: 0.0 }
     }
 
     // Call once per frame. Returns the seconds since the previous tick, capped at 0.25.
@@ -27,7 +29,13 @@ extend Clock {
         when delta > (0.25 as f32) { delta = 0.25 }
         self.last = now
         self.delta = delta
+        when self.smoothed <= (0.0 as f32) {
+            self.smoothed = delta
+        } else {
+            self.smoothed = self.smoothed * (0.85 as f32) + delta * (0.15 as f32)
+        }
         self.frames = self.frames + (1 as u32)
+        self.total_frames = self.total_frames + (1 as u64)
         span := now - self.fps_window
         when span >= 0.5 {
             self.fps = ((self.frames as f64) / span) as f32
@@ -39,6 +47,12 @@ extend Clock {
 
     // The value the last tick returned.
     pub fun delta(self) -> f32 => self.delta
+    // Exponentially smoothed frame delta in seconds.
+    pub fun smoothed_delta(self) -> f32 => self.smoothed
+    // Smoothed frame time in milliseconds.
+    pub fun frame_time_ms(self) -> f32 => self.smoothed * (1000.0 as f32)
+    // Total ticks recorded since start.
+    pub fun frame_count(self) -> u64 => self.total_frames
     // Seconds since start.
     pub fun elapsed(self) -> f64 => time::monotonic() - self.started
     // Frames per second, averaged over roughly half a second of ticks.

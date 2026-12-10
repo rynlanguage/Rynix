@@ -8,12 +8,14 @@ use rynix::math
 use rynix::three_d
 use rynix::vk_data
 use rynix::assets
+use rynix::text
 use rynix::texture
 use rynix::mesh_backend
 use rynix::shaders
 use rynix::spirv
 use rynix::model
 use rynix::text
+use rynix::geometry
 #[repr(C)]
 // Push constants for the mesh shaders in shaders.ryn. Every field is 4 bytes; the block is 224 bytes.
 struct MeshPush {
@@ -2191,11 +2193,11 @@ extend Gpu {
         when !self.ready() { return inert_frame() }
         mut index: u32 = 0
         acquire: VkAcquireFn = self.acquire as VkAcquireFn
-        result := acquire(self.device, self.swapchain, 1000000000, self.image_available, null_handle(), &raw mut index)
-        // VK_ERROR_OUT_OF_DATE_KHR: drop the swapchain so the next begin rebuilds it.
+        mut result := acquire(self.device, self.swapchain, 1000000000, self.image_available, null_handle(), &raw mut index)
+        // VK_ERROR_OUT_OF_DATE_KHR: rebuild immediately so resized frames render without blanking.
         when result == -1000001004 {
-            self.release_targets()
-            return inert_frame()
+            when !self.rebuild_targets() { return inert_frame() }
+            result = acquire(self.device, self.swapchain, 1000000000, self.image_available, null_handle(), &raw mut index)
         }
         when result != 0 && result != 1000001003 { return inert_frame() }
         reset: VkResetCmdFn = self.reset_command as VkResetCmdFn
@@ -2410,5 +2412,110 @@ extend Frame {
     pub fun draw_sphere(self, camera: three_d::Camera, center: math::Vec3, radius: f32, color: math::Color) -> bool {
         when pointer_is_null(self.resources as *u8) { return false }
         return self.draw_geometry(self.resources.sphere, self.resources.white, camera, center, math::Vec3::new(radius, radius, radius), 0.0, assets::Material::new(color))
+    }
+
+    pub fun draw_line(self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: math::Color) {
+        when self.width == 0 || self.height == 0 { return }
+        mut t := thickness
+        when t < (1.0 as f32) { t = 1.0 }
+        dx := x1 - x0
+        dy := y1 - y0
+        mut ax := dx
+        when ax < (0.0 as f32) { ax = -ax }
+        mut ay := dy
+        when ay < (0.0 as f32) { ay = -ay }
+        // Fast single-quad path for horizontal or vertical lines.
+        when ay <= (0.5 as f32) {
+            mut lx := x0
+            when x1 < x0 { lx = x1 }
+            self.draw_shape(lx, y0 - t * (0.5 as f32), ax + t, t, color, 0.0, 0.0)
+            return
+        }
+        when ax <= (0.5 as f32) {
+            mut ly := y0
+            when y1 < y0 { ly = y1 }
+            self.draw_shape(x0 - t * (0.5 as f32), ly, t, ay + t, color, 0.0, 0.0)
+            return
+        }
+        mut span := ax
+        when ay > span { span = ay }
+        mut step_px := t * (0.5 as f32)
+        when step_px < (1.0 as f32) { step_px = 1.0 }
+        mut count := (span / step_px) as i32
+        when count < 1 { count = 1 }
+        when count > 512 { count = 512 }
+        half := t * (0.5 as f32)
+        mut i: i32 = 0
+        while i <= count {
+            frac := (i as f32) / (count as f32)
+            px := x0 + dx * frac
+            py := y0 + dy * frac
+            self.draw_shape(px - half, py - half, t, t, color, half, 1.0)
+            i += 1
+        }
+    }
+
+    pub fun draw_line_3d(self, camera: three_d::Camera, start: math::Vec3, end: math::Vec3, thickness: f32, color: math::Color) -> bool {
+        when self.width == 0 || self.height == 0 { return false }
+        p0 := camera.world_to_screen(start, self.width, self.height)
+        p1 := camera.world_to_screen(end, self.width, self.height)
+        when p0.is_none() || p1.is_none() { return false }
+        a := p0.unwrap()
+        b := p1.unwrap()
+        self.draw_line(a.x, a.y, b.x, b.y, thickness, color)
+        return true
+    }
+
+    pub fun draw_aabb(self, camera: three_d::Camera, bounds: geometry::Aabb, thickness: f32, color: math::Color) -> bool {
+        when pointer_is_null(self.resources as *u8) { return false }
+        mut t := thickness
+        when t <= (0.0 as f32) { t = 0.02 }
+        c := bounds.center()
+        sz := bounds.size()
+        mut sx := sz.x
+        mut sy := sz.y
+        mut sz_z := sz.z
+        when sx < (0.0 as f32) { sx = -sx }
+        when sy < (0.0 as f32) { sy = -sy }
+        when sz_z < (0.0 as f32) { sz_z = -sz_z }
+        x0 := bounds.min.x
+        y0 := bounds.min.y
+        z0 := bounds.min.z
+        x1 := bounds.max.x
+        y1 := bounds.max.y
+        z1 := bounds.max.z
+        ex := math::Vec3::new(sx + t, t, t)
+        ey := math::Vec3::new(t, sy + t, t)
+        ez := math::Vec3::new(t, t, sz_z + t)
+        self.draw_cube_color(camera, math::Vec3::new(c.x, y0, z0), ex, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(c.x, y1, z0), ex, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(c.x, y0, z1), ex, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(c.x, y1, z1), ex, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x0, c.y, z0), ey, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x1, c.y, z0), ey, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x0, c.y, z1), ey, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x1, c.y, z1), ey, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x0, y0, c.z), ez, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x1, y0, c.z), ez, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x0, y1, c.z), ez, 0.0, color)
+        self.draw_cube_color(camera, math::Vec3::new(x1, y1, c.z), ez, 0.0, color)
+        return true
+    }
+
+    pub fun draw_grid(self, camera: three_d::Camera, center: math::Vec3, half_lines: i32, step: f32, thickness: f32, color: math::Color) -> bool {
+        when pointer_is_null(self.resources as *u8) || half_lines <= 0 || step <= (0.0 as f32) { return false }
+        mut t := thickness
+        when t <= (0.0 as f32) { t = 0.02 }
+        total_len := ((half_lines * 2) as f32) * step + t
+        sx := math::Vec3::new(total_len, t, t)
+        sz := math::Vec3::new(t, t, total_len)
+        mut i: i32 = -half_lines
+        while i <= half_lines {
+            offset := (i as f32) * step
+            self.draw_cube_color(camera, math::Vec3::new(center.x, center.y, center.z + offset), sx, 0.0, color)
+            self.draw_cube_color(camera, math::Vec3::new(center.x + offset, center.y, center.z), sz, 0.0, color)
+            i += 1
+        }
+        return true
     }
 }

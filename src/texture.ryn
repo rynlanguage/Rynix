@@ -43,12 +43,35 @@ type WicFrameFn = extern "C" fun(*u8, u32, **u8) -> i32
 type WicConvertFn = extern "C" fun(*u8, *u8, *Guid, u32, *u8, f64, u32) -> i32
 type WicSizeFn = extern "C" fun(*u8, *u32, *u32) -> i32
 type WicCopyFn = extern "C" fun(*u8, *u8, u32, u32, *u8) -> i32
+fun is_supported_image_header(bytes: *u8, length: u64) -> bool {
+    when length < 4 { return false }
+    b0 := file_data::byte(bytes, 0)
+    b1 := file_data::byte(bytes, 1)
+    b2 := file_data::byte(bytes, 2)
+    b3 := file_data::byte(bytes, 3)
+    // PNG
+    when b0 == 137 && b1 == 80 && b2 == 78 && b3 == 71 { return true }
+    // JPEG
+    when b0 == 255 && b1 == 216 && b2 == 255 { return true }
+    // BMP
+    when b0 == 66 && b1 == 77 { return true }
+    // GIF
+    when b0 == 71 && b1 == 73 && b2 == 70 && b3 == 56 { return true }
+    // TIFF (II* / MM*)
+    when (b0 == 73 && b1 == 73 && b2 == 42 && b3 == 0) || (b0 == 77 && b1 == 77 && b2 == 0 && b3 == 42) { return true }
+    // ICO
+    when b0 == 0 && b1 == 0 && b2 == 1 && b3 == 0 { return true }
+    // WebP (RIFF....WEBP)
+    when length >= 12 && b0 == 82 && b1 == 73 && b2 == 70 && b3 == 70 {
+        when file_data::byte(bytes, 8) == 87 && file_data::byte(bytes, 9) == 69 && file_data::byte(bytes, 10) == 66 && file_data::byte(bytes, 11) == 80 { return true }
+    }
+    return false
+}
 pub fun decode(bytes: *u8, length: u64) -> Texture {
     when system::os() == "linux" { return decode_png(bytes, length) }
     mut result := 0 as *TextureData
-    when pointer_is_null(bytes) || length < 8 || length > 268435456 { return Texture { data: result } }
-    // This API deliberately accepts PNG only, rather than claiming support for every WIC codec.
-    when file_data::byte(bytes, 0) != 137 || file_data::byte(bytes, 1) != 80 || file_data::byte(bytes, 2) != 78 || file_data::byte(bytes, 3) != 71 { return Texture { data: result } }
+    when pointer_is_null(bytes) || length < 4 || length > 268435456 { return Texture { data: result } }
+    when !is_supported_image_header(bytes, length) { return Texture { data: result } }
     library := load_library("ole32.dll")
     initialize: WicInitFn = load_symbol(library, "CoInitializeEx") as WicInitFn
     uninitialize: WicUninitFn = load_symbol(library, "CoUninitialize") as WicUninitFn

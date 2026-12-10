@@ -25,6 +25,7 @@ struct Message {
     private: u32,
 }
 type WindowProcedure = extern "C" fun(*u8, u32, u64, i64) -> i64
+pub type RedrawCallback = extern "C" fun(*u8)
 #[repr(C)]
 struct WindowClass {
     size: u32,
@@ -72,8 +73,38 @@ type GetCaptureFn = extern "C" fun() -> *u8
 type ShowCursorFn = extern "C" fun(i32) -> i32
 type ClipCursorFn = extern "C" fun(*Rect) -> i32
 type ClientToScreenFn = extern "C" fun(*u8, *Point) -> i32
+type GetWindowLongFn = extern "C" fun(*u8, i32) -> i64
+type SetWindowLongFn = extern "C" fun(*u8, i32, i64) -> i64
+type GetWindowRectFn = extern "C" fun(*u8, *Rect) -> i32
+type MonitorFromWindowFn = extern "C" fun(*u8, u32) -> *u8
 #[repr(C)]
-struct CloseState { closed: u32 }
+struct MonitorInfo { size: u32, monitor: Rect, work: Rect, flags: u32 }
+type GetMonitorInfoFn = extern "C" fun(*u8, *MonitorInfo) -> i32
+type OpenClipboardFn = extern "C" fun(*u8) -> i32
+type CloseClipboardFn = extern "C" fun() -> i32
+type EmptyClipboardFn = extern "C" fun() -> i32
+type GetClipboardDataFn = extern "C" fun(u32) -> *u8
+type SetClipboardDataFn = extern "C" fun(u32, *u8) -> *u8
+type GlobalAllocFn = extern "C" fun(u32, u64) -> *u8
+type GlobalLockFn = extern "C" fun(*u8) -> *u8
+type GlobalUnlockFn = extern "C" fun(*u8) -> i32
+type GlobalFreeFn = extern "C" fun(*u8) -> *u8
+#[repr(C)]
+struct CloseState {
+    closed: u32,
+    resized: u32,
+    in_size_move: u32,
+    width: u32,
+    height: u32,
+    on_redraw: *u8,
+    redraw_ctx: *u8,
+    fullscreen: u32,
+    saved_style: i64,
+    saved_left: i32,
+    saved_top: i32,
+    saved_right: i32,
+    saved_bottom: i32,
+}
 #[repr(C)]
 struct CreateState { parameter: *CloseState }
 #[repr(C)]
@@ -100,6 +131,47 @@ fun rynix_window_proc(hwnd: *u8, message: u32, w_param: u64, l_param: i64) -> i6
         create := l_param as *CreateState
         set_data: SetUserDataFn = load_symbol(user32, "SetWindowLongPtrW") as SetUserDataFn
         set_data(hwnd, -21, create.parameter as *u8)
+    }
+    when message == 5 {
+        state := get_data(hwnd, -21) as *CloseState
+        when !pointer_is_null(state as *u8) {
+            w := (l_param & 65535) as u32
+            h := ((l_param >> 16) & 65535) as u32
+            state.width = w
+            state.height = h
+            state.resized = 1
+            when w_param != 1 && w > (0 as u32) && h > (0 as u32) && !pointer_is_null(state.on_redraw) {
+                redraw: RedrawCallback = state.on_redraw as RedrawCallback
+                redraw(state.redraw_ctx)
+            }
+        }
+        unload_library(user32)
+        return 0
+    }
+    when message == 15 {
+        state := get_data(hwnd, -21) as *CloseState
+        when !pointer_is_null(state as *u8) && state.in_size_move != 0 && !pointer_is_null(state.on_redraw) {
+            redraw: RedrawCallback = state.on_redraw as RedrawCallback
+            redraw(state.redraw_ctx)
+        }
+    }
+    when message == 20 {
+        unload_library(user32)
+        return 1
+    }
+    when message == 561 {
+        state := get_data(hwnd, -21) as *CloseState
+        when !pointer_is_null(state as *u8) { state.in_size_move = 1 }
+    }
+    when message == 562 {
+        state := get_data(hwnd, -21) as *CloseState
+        when !pointer_is_null(state as *u8) {
+            state.in_size_move = 0
+            when !pointer_is_null(state.on_redraw) {
+                redraw: RedrawCallback = state.on_redraw as RedrawCallback
+                redraw(state.redraw_ctx)
+            }
+        }
     }
     when message == 16 || message == 2 {
         state := get_data(hwnd, -21) as *CloseState
@@ -307,6 +379,7 @@ pub struct Window {
     hidden_calls: u32,
     mouse_dx: i32,
     mouse_dy: i32,
+    mouse_wheel_delta: i32,
     handle: *u8,
     user32: *u8,
     // Stable null. PeekMessage must not reuse message.hwnd: that field becomes
@@ -364,7 +437,7 @@ fun inert_window(null_handle: *u8) -> Window {
     return Window {
         linux: 0 as *linux_window::LinuxWindowState,
         state: 0 as *CloseState,
-        captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0,
+        captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0, mouse_wheel_delta: 0,
         handle: null_handle,
         user32: null_handle,
         null_pointer: null_handle,
@@ -544,6 +617,21 @@ extend Window {
 
         state := memory::allocate(sizeof(CloseState)) as *CloseState
         when pointer_is_null(state as *u8) { release_libraries(user32) unload_library(kernel32) return inert_window(null_handle) }
+        *state = CloseState {
+            closed: 0,
+            resized: 0,
+            in_size_move: 0,
+            width: width,
+            height: height,
+            on_redraw: null_handle,
+            redraw_ctx: null_handle,
+            fullscreen: 0,
+            saved_style: 0,
+            saved_left: 0,
+            saved_top: 0,
+            saved_right: 0,
+            saved_bottom: 0,
+        }
         create: CreateWindowFn = load_symbol(user32, "CreateWindowExW") as CreateWindowFn
         handle := create(
             0, &raw mut class_name, &raw mut title_wide, 13565952,
@@ -566,7 +654,7 @@ extend Window {
         return Window {
         linux: 0 as *linux_window::LinuxWindowState,
             state: state,
-            captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0,
+            captured: false, hidden_calls: 0, mouse_dx: 0, mouse_dy: 0, mouse_wheel_delta: 0,
             handle: handle,
             user32: user32,
             null_pointer: null_handle,
@@ -609,6 +697,9 @@ extend Window {
         when !pointer_is_null(self.linux as *u8) { return linux_window::x11_poll(self.linux, 0) }
         self.mouse_dx = 0
         self.mouse_dy = 0
+        self.mouse_wheel_delta = 0
+        state := self.state
+        when !pointer_is_null(state as *u8) { state.resized = 0 }
         when !self.is_open() { self.release_mouse() return false }
         when pointer_is_null(self.peek_message) || pointer_is_null(self.translate_message) || pointer_is_null(self.dispatch_message) {
             return false
@@ -636,6 +727,11 @@ extend Window {
                 when message.message == 8 || message.message == 31 { self.release_mouse() }
                 when message.message == 255 && self.captured && self.is_focused() {
                     self.read_mouse(message.l_param as *u8)
+                }
+                when message.message == 522 {
+                    raw_wheel := ((message.w_param >> 16) & 65535) as i32
+                    signed_wheel := when raw_wheel >= 32768 { raw_wheel - 65536 } else { raw_wheel }
+                    self.mouse_wheel_delta += signed_wheel / 120
                 }
             }
             code := message_key(message.message, message.w_param, message.l_param)
@@ -772,6 +868,7 @@ extend Window {
     pub fun mouse_captured(self) -> bool { when !pointer_is_null(self.linux as *u8) { return self.linux.captured && linux_window::x11_focused(self.linux) } return self.captured && self.is_open() && self.is_focused() }
     pub fun mouse_delta_x(self) -> i32 { when !pointer_is_null(self.linux as *u8) { return self.linux.dx } return self.mouse_dx }
     pub fun mouse_delta_y(self) -> i32 { when !pointer_is_null(self.linux as *u8) { return self.linux.dy } return self.mouse_dy }
+    pub fun mouse_wheel(self) -> i32 { when !pointer_is_null(self.linux as *u8) { return self.linux.wheel } return self.mouse_wheel_delta }
 
     pub fun native_handle(self) -> *u8 { return self.handle }
 
@@ -809,6 +906,313 @@ extend Window {
         wide := encode_title(title)
         set_text: SetWindowTextFn = self.set_window_text as SetWindowTextFn
         return set_text(self.handle, &raw mut wide) != (0 as i32)
+    }
+
+    pub fun was_resized(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return self.linux.resized }
+        when pointer_is_null(self.state as *u8) { return false }
+        return self.state.resized != (0 as u32)
+    }
+
+    pub fun set_redraw_callback(self, callback: RedrawCallback, context: *u8) {
+        when !pointer_is_null(self.linux as *u8) {
+            lx := self.linux
+            lx.on_redraw = callback as *u8
+            lx.redraw_ctx = context
+            return
+        }
+        state := self.state
+        when pointer_is_null(state as *u8) { return }
+        state.on_redraw = callback as *u8
+        state.redraw_ctx = context
+    }
+
+    pub fun clear_redraw_callback(self) {
+        when !pointer_is_null(self.linux as *u8) {
+            lx := self.linux
+            lx.on_redraw = 0 as *u8
+            lx.redraw_ctx = 0 as *u8
+            return
+        }
+        state := self.state
+        when pointer_is_null(state as *u8) { return }
+        state.on_redraw = self.null_pointer
+        state.redraw_ctx = self.null_pointer
+    }
+
+    pub fun refresh(self) {
+        when !pointer_is_null(self.linux as *u8) {
+            when !pointer_is_null(self.linux.on_redraw) {
+                redraw: RedrawCallback = self.linux.on_redraw as RedrawCallback
+                redraw(self.linux.redraw_ctx)
+            }
+            return
+        }
+        when pointer_is_null(self.state as *u8) { return }
+        when !pointer_is_null(self.state.on_redraw) {
+            redraw: RedrawCallback = self.state.on_redraw as RedrawCallback
+            redraw(self.state.redraw_ctx)
+        }
+    }
+
+    pub fun is_minimized(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return !self.linux.mapped }
+        when !self.is_open() { return false }
+        fn_ptr := load_symbol(self.user32, "IsIconic")
+        when pointer_is_null(fn_ptr) { return false }
+        iconic: IsWindowFn = fn_ptr as IsWindowFn
+        return iconic(self.handle) != (0 as i32)
+    }
+
+    pub fun is_maximized(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return false }
+        when !self.is_open() { return false }
+        fn_ptr := load_symbol(self.user32, "IsZoomed")
+        when pointer_is_null(fn_ptr) { return false }
+        zoomed: IsWindowFn = fn_ptr as IsWindowFn
+        return zoomed(self.handle) != (0 as i32)
+    }
+
+    pub fun minimize(self) {
+        when !pointer_is_null(self.linux as *u8) { return }
+        when !self.is_open() { return }
+        fn_ptr := load_symbol(self.user32, "ShowWindow")
+        when !pointer_is_null(fn_ptr) {
+            show: ShowWindowFn = fn_ptr as ShowWindowFn
+            show(self.handle, 6)
+        }
+    }
+
+    pub fun maximize(self) {
+        when !pointer_is_null(self.linux as *u8) { return }
+        when !self.is_open() { return }
+        fn_ptr := load_symbol(self.user32, "ShowWindow")
+        when !pointer_is_null(fn_ptr) {
+            show: ShowWindowFn = fn_ptr as ShowWindowFn
+            show(self.handle, 3)
+        }
+    }
+
+    pub fun restore(self) {
+        when !pointer_is_null(self.linux as *u8) { return }
+        when !self.is_open() { return }
+        fn_ptr := load_symbol(self.user32, "ShowWindow")
+        when !pointer_is_null(fn_ptr) {
+            show: ShowWindowFn = fn_ptr as ShowWindowFn
+            show(self.handle, 9)
+        }
+    }
+
+    pub fun is_fullscreen(self) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return self.linux.fullscreen }
+        when pointer_is_null(self.state as *u8) { return false }
+        return self.state.fullscreen != (0 as u32)
+    }
+
+    pub fun set_fullscreen(self, enabled: bool) -> bool {
+        when !pointer_is_null(self.linux as *u8) { return linux_window::x11_set_fullscreen(self.linux, enabled) }
+        when !self.is_open() { return false }
+        state := self.state
+        when pointer_is_null(state as *u8) { return false }
+        want: u32 = when enabled { 1 } else { 0 }
+        when state.fullscreen == want { return true }
+        get_style_ptr := load_symbol(self.user32, "GetWindowLongPtrW")
+        set_style_ptr := load_symbol(self.user32, "SetWindowLongPtrW")
+        get_rect_ptr := load_symbol(self.user32, "GetWindowRect")
+        mon_from_ptr := load_symbol(self.user32, "MonitorFromWindow")
+        mon_info_ptr := load_symbol(self.user32, "GetMonitorInfoW")
+        when pointer_is_null(get_style_ptr) || pointer_is_null(set_style_ptr) || pointer_is_null(get_rect_ptr) || pointer_is_null(mon_from_ptr) || pointer_is_null(mon_info_ptr) || pointer_is_null(self.set_window_pos) {
+            return false
+        }
+        get_style: GetWindowLongFn = get_style_ptr as GetWindowLongFn
+        set_style: SetWindowLongFn = set_style_ptr as SetWindowLongFn
+        get_rect: GetWindowRectFn = get_rect_ptr as GetWindowRectFn
+        mon_from: MonitorFromWindowFn = mon_from_ptr as MonitorFromWindowFn
+        mon_info: GetMonitorInfoFn = mon_info_ptr as GetMonitorInfoFn
+        set_pos: SetWindowPosFn = self.set_window_pos as SetWindowPosFn
+        when enabled {
+            mut rect := Rect { left: 0, top: 0, right: 0, bottom: 0 }
+            when get_rect(self.handle, &raw mut rect) == (0 as i32) { return false }
+            style := get_style(self.handle, -16)
+            monitor := mon_from(self.handle, 2)
+            when pointer_is_null(monitor) { return false }
+            mut mi := MonitorInfo {
+                size: sizeof(MonitorInfo) as u32,
+                monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                flags: 0,
+            }
+            when mon_info(monitor, &raw mut mi) == (0 as i32) { return false }
+            state.saved_style = style
+            state.saved_left = rect.left
+            state.saved_top = rect.top
+            state.saved_right = rect.right
+            state.saved_bottom = rect.bottom
+            borderless := (style & (-13565953)) | (-1879048192)
+            set_style(self.handle, -16, borderless)
+            mw := mi.monitor.right - mi.monitor.left
+            mh := mi.monitor.bottom - mi.monitor.top
+            set_pos(self.handle, self.null_pointer, mi.monitor.left, mi.monitor.top, mw, mh, 36)
+            state.fullscreen = 1
+            return true
+        } else {
+            mut restore_style := state.saved_style
+            when restore_style == (0 as i64) { restore_style = 13565952 | 268435456 }
+            set_style(self.handle, -16, restore_style)
+            rw := state.saved_right - state.saved_left
+            rh := state.saved_bottom - state.saved_top
+            set_pos(self.handle, self.null_pointer, state.saved_left, state.saved_top, rw, rh, 36)
+            state.fullscreen = 0
+            return true
+        }
+    }
+
+    pub fun clipboard_text(self) -> String {
+        mut out := String()
+        when !pointer_is_null(self.linux as *u8) || !self.is_open() { return out }
+        open_ptr := load_symbol(self.user32, "OpenClipboard")
+        close_ptr := load_symbol(self.user32, "CloseClipboard")
+        get_ptr := load_symbol(self.user32, "GetClipboardData")
+        kernel32 := load_library("kernel32.dll")
+        when pointer_is_null(open_ptr) || pointer_is_null(close_ptr) || pointer_is_null(get_ptr) || pointer_is_null(kernel32) {
+            when !pointer_is_null(kernel32) { unload_library(kernel32) }
+            return out
+        }
+        lock_ptr := load_symbol(kernel32, "GlobalLock")
+        unlock_ptr := load_symbol(kernel32, "GlobalUnlock")
+        when pointer_is_null(lock_ptr) || pointer_is_null(unlock_ptr) {
+            unload_library(kernel32)
+            return out
+        }
+        open_cb: OpenClipboardFn = open_ptr as OpenClipboardFn
+        close_cb: CloseClipboardFn = close_ptr as CloseClipboardFn
+        get_cb: GetClipboardDataFn = get_ptr as GetClipboardDataFn
+        lock_mem: GlobalLockFn = lock_ptr as GlobalLockFn
+        unlock_mem: GlobalUnlockFn = unlock_ptr as GlobalUnlockFn
+        when open_cb(self.handle) == (0 as i32) {
+            unload_library(kernel32)
+            return out
+        }
+        hdata := get_cb(13)
+        when !pointer_is_null(hdata) {
+            wide_ptr := lock_mem(hdata) as *u16
+            when !pointer_is_null(wide_ptr as *u8) {
+                mut idx: u64 = 0
+                while idx < 1048576 {
+                    unit_ptr := ((wide_ptr as u64) + idx * 2) as *u16
+                    unit := (*unit_ptr) as u32
+                    when unit == (0 as u32) { break }
+                    mut scalar: u32 = unit
+                    when unit >= 55296 && unit <= 56319 {
+                        next_ptr := ((wide_ptr as u64) + (idx + 1) * 2) as *u16
+                        next_u := (*next_ptr) as u32
+                        when next_u >= 56320 && next_u <= 57343 {
+                            scalar = 65536 + (((unit - 55296) << 10) | (next_u - 56320))
+                            idx += 1
+                        }
+                    }
+                    out.push(scalar as char)
+                    idx += 1
+                }
+                unlock_mem(hdata)
+            }
+        }
+        close_cb()
+        unload_library(kernel32)
+        return out
+    }
+
+    pub fun set_clipboard_text(self, text: str) -> bool {
+        when !pointer_is_null(self.linux as *u8) || !self.is_open() { return false }
+        open_ptr := load_symbol(self.user32, "OpenClipboard")
+        close_ptr := load_symbol(self.user32, "CloseClipboard")
+        empty_ptr := load_symbol(self.user32, "EmptyClipboard")
+        set_ptr := load_symbol(self.user32, "SetClipboardData")
+        kernel32 := load_library("kernel32.dll")
+        when pointer_is_null(open_ptr) || pointer_is_null(close_ptr) || pointer_is_null(empty_ptr) || pointer_is_null(set_ptr) || pointer_is_null(kernel32) {
+            when !pointer_is_null(kernel32) { unload_library(kernel32) }
+            return false
+        }
+        alloc_ptr := load_symbol(kernel32, "GlobalAlloc")
+        lock_ptr := load_symbol(kernel32, "GlobalLock")
+        unlock_ptr := load_symbol(kernel32, "GlobalUnlock")
+        free_ptr := load_symbol(kernel32, "GlobalFree")
+        when pointer_is_null(alloc_ptr) || pointer_is_null(lock_ptr) || pointer_is_null(unlock_ptr) || pointer_is_null(free_ptr) {
+            unload_library(kernel32)
+            return false
+        }
+        open_cb: OpenClipboardFn = open_ptr as OpenClipboardFn
+        close_cb: CloseClipboardFn = close_ptr as CloseClipboardFn
+        empty_cb: EmptyClipboardFn = empty_ptr as EmptyClipboardFn
+        set_cb: SetClipboardDataFn = set_ptr as SetClipboardDataFn
+        galloc: GlobalAllocFn = alloc_ptr as GlobalAllocFn
+        glock: GlobalLockFn = lock_ptr as GlobalLockFn
+        gunlock: GlobalUnlockFn = unlock_ptr as GlobalUnlockFn
+        gfree: GlobalFreeFn = free_ptr as GlobalFreeFn
+        src := String(text)
+        byte_count := (src.len() + 1) * 2
+        hmem := galloc(2, byte_count)
+        when pointer_is_null(hmem) {
+            unload_library(kernel32)
+            return false
+        }
+        buf := glock(hmem) as *u16
+        when pointer_is_null(buf as *u8) {
+            gfree(hmem)
+            unload_library(kernel32)
+            return false
+        }
+        mut unit: u64 = 0
+        mut bi: u64 = 0
+        while bi < src.len() {
+            first := src.byte_at(bi) as u32
+            mut scalar: u32 = 0
+            when first < 128 {
+                scalar = first
+                bi += 1
+            } else when first < 224 {
+                second := src.byte_at(bi + 1) as u32
+                scalar = ((first & 31) << 6) | (second & 63)
+                bi += 2
+            } else when first < 240 {
+                second := src.byte_at(bi + 1) as u32
+                third := src.byte_at(bi + 2) as u32
+                scalar = ((first & 15) << 12) | ((second & 63) << 6) | (third & 63)
+                bi += 3
+            } else {
+                second := src.byte_at(bi + 1) as u32
+                third := src.byte_at(bi + 2) as u32
+                fourth := src.byte_at(bi + 3) as u32
+                scalar = ((first & 7) << 18) | ((second & 63) << 12) | ((third & 63) << 6) | (fourth & 63)
+                bi += 4
+            }
+            when scalar <= 65535 {
+                dst := ((buf as u64) + unit * 2) as *u16
+                *dst = scalar as u16
+                unit += 1
+            } else {
+                adj := scalar - 65536
+                dst0 := ((buf as u64) + unit * 2) as *u16
+                dst1 := ((buf as u64) + (unit + 1) * 2) as *u16
+                *dst0 = (55296 + (adj >> 10)) as u16
+                *dst1 = (56320 + (adj & 1023)) as u16
+                unit += 2
+            }
+        }
+        nul := ((buf as u64) + unit * 2) as *u16
+        *nul = 0 as u16
+        gunlock(hmem)
+        when open_cb(self.handle) == (0 as i32) {
+            gfree(hmem)
+            unload_library(kernel32)
+            return false
+        }
+        empty_cb()
+        ok := !pointer_is_null(set_cb(13, hmem))
+        close_cb()
+        when !ok { gfree(hmem) }
+        unload_library(kernel32)
+        return ok
     }
 
     // Input reflects the state sampled by the last poll_events call.
