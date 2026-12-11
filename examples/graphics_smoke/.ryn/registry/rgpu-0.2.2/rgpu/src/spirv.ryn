@@ -1,0 +1,1044 @@
+// SPIR-V module builder for the compute kernel subset of ryn-gpu. A module is built one instruction at a
+// time with `mut` methods, and `finish` returns its words. The words are kept in sections that are written
+// in the order the SPIR-V logical layout requires: header (capabilities, memory model, entry points,
+// execution modes), annotations, types/constants/global variables, function definitions.
+//
+// Ids come from `new_id`. Types and constants are created once and cached in the module. Blocks are
+// explicit: the caller creates each label with `new_id`, branches to it, and places it with `label_id`.
+// Only the operations the kernels use are here; the module is checked by the Vulkan driver and by the
+// validation layer when a kernel is created.
+
+const SPIRV_MAGIC: u32 = 119734787    // 0x07230203
+const SPIRV_VERSION_1_3: u32 = 66304  // 0x00010300
+
+const OP_MEMORY_MODEL: u32 = 14
+const OP_ENTRY_POINT: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+const OP_CAPABILITY: u32 = 17
+const OP_TYPE_VOID: u32 = 19
+const OP_TYPE_BOOL: u32 = 20
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_EXT_INST_IMPORT: u32 = 11
+const OP_EXT_INST: u32 = 12
+const OP_TYPE_FUNCTION: u32 = 33
+const OP_TYPE_ARRAY: u32 = 28
+const OP_TYPE_FLOAT: u32 = 22
+const OP_CONSTANT: u32 = 43
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_VARIABLE: u32 = 59
+const OP_LOAD: u32 = 61
+const OP_STORE: u32 = 62
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_ARRAY_LENGTH: u32 = 68
+const OP_DECORATE: u32 = 71
+const OP_MEMBER_DECORATE: u32 = 72
+const OP_IADD: u32 = 128
+const OP_FADD: u32 = 129
+const OP_FMUL: u32 = 133
+const OP_FSUB: u32 = 131
+const OP_FDIV: u32 = 136
+const OP_FNEGATE: u32 = 127
+const OP_CONVERT_F_TO_U: u32 = 109
+const OP_CONVERT_U_TO_F: u32 = 112
+const OP_FORD_EQUAL: u32 = 180
+const OP_FORD_NOT_EQUAL: u32 = 182
+const OP_FORD_LESS_THAN: u32 = 184
+const OP_FORD_GREATER_THAN: u32 = 186
+const OP_FORD_LESS_THAN_EQUAL: u32 = 188
+const OP_FORD_GREATER_THAN_EQUAL: u32 = 190
+const OP_LOGICAL_OR: u32 = 166
+const OP_LOGICAL_AND: u32 = 167
+const OP_LOGICAL_NOT: u32 = 168
+const OP_ISUB: u32 = 130
+const OP_IMUL: u32 = 132
+const OP_UDIV: u32 = 134
+const OP_UMOD: u32 = 137
+const OP_IEQUAL: u32 = 170
+const OP_INOT_EQUAL: u32 = 171
+const OP_UGREATER_THAN: u32 = 172
+const OP_UGREATER_THAN_EQUAL: u32 = 174
+const OP_ULESS_THAN: u32 = 176
+const OP_ULESS_THAN_EQUAL: u32 = 178
+const OP_SHIFT_RIGHT_LOGICAL: u32 = 194
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196
+const OP_BITWISE_OR: u32 = 197
+const OP_BITWISE_XOR: u32 = 198
+const OP_BITWISE_AND: u32 = 199
+const OP_CONTROL_BARRIER: u32 = 224
+const OP_PHI: u32 = 245
+const OP_LOOP_MERGE: u32 = 246
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_BRANCH: u32 = 249
+const OP_BRANCH_CONDITIONAL: u32 = 250
+const OP_RETURN: u32 = 253
+
+// Enumerants.
+const CAPABILITY_SHADER: u32 = 1
+const ADDRESSING_LOGICAL: u32 = 0
+const MEMORY_MODEL_GLSL450: u32 = 1
+const EXECUTION_MODEL_GLCOMPUTE: u32 = 5
+const EXECUTION_MODE_LOCAL_SIZE: u32 = 17
+const STORAGE_INPUT: u32 = 1
+const STORAGE_STORAGE_BUFFER: u32 = 12
+const STORAGE_WORKGROUP: u32 = 4
+const STORAGE_FUNCTION: u32 = 7
+const DECORATION_BLOCK: u32 = 2
+const DECORATION_ARRAY_STRIDE: u32 = 6
+const DECORATION_BUILTIN: u32 = 11
+const DECORATION_OFFSET: u32 = 35
+const DECORATION_BINDING: u32 = 33
+const DECORATION_DESCRIPTOR_SET: u32 = 34
+const BUILTIN_WORKGROUP_ID: u32 = 26
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27
+const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28
+
+// Scopes and memory semantics of the workgroup barrier: workgroup scope, acquire-release, workgroup memory.
+const SCOPE_WORKGROUP: u32 = 2
+const SEMANTICS_WORKGROUP_BARRIER: u32 = 264
+
+// The name "main" packed into words, zero-terminated (little endian, as SPIR-V literal strings are).
+const NAME_MAIN_WORD: u32 = 1852399981
+
+// Operand lists of fixed length.
+fun ops1(a: u32) -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    v.push(a)
+    return v
+}
+
+fun ops2(a: u32, b: u32) -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    v.push(a)
+    v.push(b)
+    return v
+}
+
+fun ops3(a: u32, b: u32, c: u32) -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    return v
+}
+
+fun ops4(a: u32, b: u32, c: u32, d: u32) -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    return v
+}
+
+fun ops5(a: u32, b: u32, c: u32, d: u32, e: u32) -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v.push(e)
+    return v
+}
+
+fun no_ops() -> Vec<u32> {
+    mut v: Vec<u32> = Vec()
+    return v
+}
+
+// One instruction: the word count and opcode, then the operands.
+fun instr(opcode: u32, operands: Vec<u32>) -> Vec<u32> {
+    mut words: Vec<u32> = Vec()
+    count := operands.len() + 1
+    words.push((((count as u32) << 16)) | opcode)
+    mut i: u64 = 0
+    while i < operands.len() {
+        words.push(operands[i])
+        i += 1
+    }
+    return words
+}
+
+// Appends every word of `words` to `out`.
+fun append_all(out: Vec<u32>, words: Vec<u32>) -> Vec<u32> {
+    mut result := out
+    for word in words {
+        result.push(word)
+    }
+    return result
+}
+
+pub struct Module {
+    pub next: u32,
+    pub header: Vec<u32>,
+    pub annotations: Vec<u32>,
+    pub globals: Vec<u32>,
+    pub functions: Vec<u32>,
+    pub void_t: u32,
+    pub fn_void_t: u32,
+    pub bool_t: u32,
+    pub u32_t: u32,
+    pub v3u_t: u32,
+    pub ptr_input_v3u_t: u32,
+    pub ptr_input_u32_t: u32,
+    pub block_t: u32,
+    pub ptr_block_t: u32,
+    pub ptr_sb_u32_t: u32,
+    pub ptr_wg_u32_t: u32,
+    pub ptr_wg_f32_t: u32,
+    pub f32_t: u32,
+    pub block_f32_t: u32,
+    pub ptr_block_f32_t: u32,
+    pub ptr_sb_f32_t: u32,
+    pub fconst_values: Vec<u32>,
+    pub fconst_ids: Vec<u32>,
+    pub ptr_fn_u32_t: u32,
+    pub ptr_fn_f32_t: u32,
+    pub const_values: Vec<u32>,
+    pub const_ids: Vec<u32>,
+    pub glsl_id: u32,
+}
+
+extend Module {
+    // An empty module with the capability and memory model of a GLSL 450 compute shader.
+    pub fun new() -> Module {
+        mut m := Module {
+            next: 0,
+            header: Vec<u32>(),
+            annotations: Vec<u32>(),
+            globals: Vec<u32>(),
+            functions: Vec<u32>(),
+            void_t: 0,
+            fn_void_t: 0,
+            bool_t: 0,
+            u32_t: 0,
+            v3u_t: 0,
+            ptr_input_v3u_t: 0,
+            ptr_input_u32_t: 0,
+            block_t: 0,
+            ptr_block_t: 0,
+            ptr_sb_u32_t: 0,
+            ptr_wg_u32_t: 0,
+            ptr_wg_f32_t: 0,
+            f32_t: 0,
+            block_f32_t: 0,
+            ptr_block_f32_t: 0,
+            ptr_sb_f32_t: 0,
+            fconst_values: Vec<u32>(),
+            fconst_ids: Vec<u32>(),
+            ptr_fn_u32_t: 0,
+            ptr_fn_f32_t: 0,
+            const_values: Vec<u32>(),
+            const_ids: Vec<u32>(),
+            glsl_id: 0,
+        }
+        m.add_header(instr(OP_CAPABILITY, ops1(CAPABILITY_SHADER)))
+        m.add_header(instr(OP_MEMORY_MODEL, ops2(ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450)))
+        return m
+    }
+
+    pub fun new_id(mut self) -> u32 {
+        self.next += 1
+        return self.next
+    }
+
+    fun add_header(mut self, words: Vec<u32>) {
+        self.header = append_all(self.header.clone(), words)
+    }
+
+    fun add_annotation(mut self, words: Vec<u32>) {
+        self.annotations = append_all(self.annotations.clone(), words)
+    }
+
+    fun add_global(mut self, words: Vec<u32>) {
+        self.globals = append_all(self.globals.clone(), words)
+    }
+
+    fun add_function(mut self, words: Vec<u32>) {
+        self.functions = append_all(self.functions.clone(), words)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Types and constants (created on first use)
+
+    pub fun void_type(mut self) -> u32 {
+        when self.void_t == 0 {
+            id := self.new_id()
+            self.void_t = id
+            self.add_global(instr(OP_TYPE_VOID, ops1(id)))
+        }
+        return self.void_t
+    }
+
+    pub fun bool_type(mut self) -> u32 {
+        when self.bool_t == 0 {
+            id := self.new_id()
+            self.bool_t = id
+            self.add_global(instr(OP_TYPE_BOOL, ops1(id)))
+        }
+        return self.bool_t
+    }
+
+    pub fun u32_type(mut self) -> u32 {
+        when self.u32_t == 0 {
+            id := self.new_id()
+            self.u32_t = id
+            self.add_global(instr(OP_TYPE_INT, ops3(id, 32, 0)))
+        }
+        return self.u32_t
+    }
+
+    // `void()`, the type of a kernel entry point.
+    pub fun fn_void_type(mut self) -> u32 {
+        when self.fn_void_t == 0 {
+            void := self.void_type()
+            id := self.new_id()
+            self.fn_void_t = id
+            self.add_global(instr(OP_TYPE_FUNCTION, ops2(id, void)))
+        }
+        return self.fn_void_t
+    }
+
+    // A 32-bit unsigned constant. Equal constants are shared.
+    pub fun const_u32(mut self, value: u32) -> u32 {
+        t := self.u32_type()
+        mut i: u64 = 0
+        while i < self.const_values.len() {
+            when self.const_values[i] == value {
+                return self.const_ids[i]
+            }
+            i += 1
+        }
+        id := self.new_id()
+        self.add_global(instr(OP_CONSTANT, ops3(t, id, value)))
+        self.const_values.push(value)
+        self.const_ids.push(id)
+        return id
+    }
+
+    pub fun v3u_type(mut self) -> u32 {
+        when self.v3u_t == 0 {
+            u := self.u32_type()
+            id := self.new_id()
+            self.v3u_t = id
+            self.add_global(instr(OP_TYPE_VECTOR, ops3(id, u, 3)))
+        }
+        return self.v3u_t
+    }
+
+    pub fun ptr_input_v3u_type(mut self) -> u32 {
+        when self.ptr_input_v3u_t == 0 {
+            v := self.v3u_type()
+            id := self.new_id()
+            self.ptr_input_v3u_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_INPUT, v)))
+        }
+        return self.ptr_input_v3u_t
+    }
+
+    pub fun ptr_input_u32_type(mut self) -> u32 {
+        when self.ptr_input_u32_t == 0 {
+            u := self.u32_type()
+            id := self.new_id()
+            self.ptr_input_u32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_INPUT, u)))
+        }
+        return self.ptr_input_u32_t
+    }
+
+    // The block of a storage buffer of u32: a runtime array with a stride of 4, in a struct with offset 0.
+    fun block_type(mut self) -> u32 {
+        when self.block_t == 0 {
+            u := self.u32_type()
+            rta := self.new_id()
+            self.add_global(instr(OP_TYPE_RUNTIME_ARRAY, ops2(rta, u)))
+            self.add_annotation(instr(OP_DECORATE, ops3(rta, DECORATION_ARRAY_STRIDE, 4)))
+            id := self.new_id()
+            self.block_t = id
+            self.add_global(instr(OP_TYPE_STRUCT, ops2(id, rta)))
+            self.add_annotation(instr(OP_DECORATE, ops2(id, DECORATION_BLOCK)))
+            self.add_annotation(instr(OP_MEMBER_DECORATE, ops4(id, 0, DECORATION_OFFSET, 0)))
+        }
+        return self.block_t
+    }
+
+    fun ptr_block_type(mut self) -> u32 {
+        when self.ptr_block_t == 0 {
+            block := self.block_type()
+            id := self.new_id()
+            self.ptr_block_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_STORAGE_BUFFER, block)))
+        }
+        return self.ptr_block_t
+    }
+
+    pub fun ptr_wg_u32_type(mut self) -> u32 {
+        when self.ptr_wg_u32_t == 0 {
+            u := self.u32_type()
+            id := self.new_id()
+            self.ptr_wg_u32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_WORKGROUP, u)))
+        }
+        return self.ptr_wg_u32_t
+    }
+
+    pub fun ptr_wg_f32_type(mut self) -> u32 {
+        when self.ptr_wg_f32_t == 0 {
+            f := self.f32_type()
+            id := self.new_id()
+            self.ptr_wg_f32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_WORKGROUP, f)))
+        }
+        return self.ptr_wg_f32_t
+    }
+
+    pub fun ptr_fn_u32_type(mut self) -> u32 {
+        when self.ptr_fn_u32_t == 0 {
+            u := self.u32_type()
+            id := self.new_id()
+            self.ptr_fn_u32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_FUNCTION, u)))
+        }
+        return self.ptr_fn_u32_t
+    }
+
+    // A pointer to one u32 element of a storage buffer.
+    pub fun ptr_sb_u32_type(mut self) -> u32 {
+        when self.ptr_sb_u32_t == 0 {
+            u := self.u32_type()
+            id := self.new_id()
+            self.ptr_sb_u32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_STORAGE_BUFFER, u)))
+        }
+        return self.ptr_sb_u32_t
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Interface
+
+    // A storage buffer of u32 in descriptor set 0 at `binding`. Returns the variable, which is a pointer to
+    // the buffer's block; `element` takes its elements and `array_length` its length.
+    pub fun storage_buffer(mut self, binding: u32) -> u32 {
+        ptr := self.ptr_block_type()
+        id := self.new_id()
+        self.add_global(instr(OP_VARIABLE, ops3(ptr, id, STORAGE_STORAGE_BUFFER)))
+        self.add_annotation(instr(OP_DECORATE, ops3(id, DECORATION_DESCRIPTOR_SET, 0)))
+        self.add_annotation(instr(OP_DECORATE, ops3(id, DECORATION_BINDING, binding)))
+        return id
+    }
+
+    // The uvec3 input variable of built-in `builtin` (a BuiltIn enumerant).
+    fun builtin_input(mut self, builtin: u32) -> u32 {
+        ptr := self.ptr_input_v3u_type()
+        id := self.new_id()
+        self.add_global(instr(OP_VARIABLE, ops3(ptr, id, STORAGE_INPUT)))
+        self.add_annotation(instr(OP_DECORATE, ops3(id, DECORATION_BUILTIN, builtin)))
+        return id
+    }
+
+    // The built-in gl_GlobalInvocationId, a uvec3 input.
+    pub fun global_invocation_id(mut self) -> u32 {
+        return self.builtin_input(BUILTIN_GLOBAL_INVOCATION_ID)
+    }
+
+    // The built-in gl_LocalInvocationId: this invocation's id inside its workgroup.
+    pub fun local_invocation_id(mut self) -> u32 {
+        return self.builtin_input(BUILTIN_LOCAL_INVOCATION_ID)
+    }
+
+    // The built-in gl_WorkGroupID: the workgroup this invocation belongs to.
+    pub fun workgroup_id(mut self) -> u32 {
+        return self.builtin_input(BUILTIN_WORKGROUP_ID)
+    }
+
+    // An array of `length` u32 in workgroup memory, shared by the invocations of one workgroup. Returns the
+    // variable; `shared_element` takes its elements. The workgroup must synchronise with `barrier_workgroup`.
+    pub fun shared_u32(mut self, length: u32) -> u32 {
+        u := self.u32_type()
+        len := self.const_u32(length)
+        array := self.new_id()
+        self.add_global(instr(OP_TYPE_ARRAY, ops3(array, u, len)))
+        ptr_array := self.new_id()
+        self.add_global(instr(OP_TYPE_POINTER, ops3(ptr_array, STORAGE_WORKGROUP, array)))
+        id := self.new_id()
+        self.add_global(instr(OP_VARIABLE, ops3(ptr_array, id, STORAGE_WORKGROUP)))
+        return id
+    }
+
+    // A pointer to element `index` of the workgroup array `shared`.
+    pub fun shared_element(mut self, shared: u32, index: u32) -> u32 {
+        result := self.ptr_wg_u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_ACCESS_CHAIN, ops4(result, id, shared, index)))
+        return id
+    }
+
+    // An array of `length` f32 in workgroup memory, shared by the invocations of one workgroup.
+    pub fun shared_f32(mut self, length: u32) -> u32 {
+        f := self.f32_type()
+        len := self.const_u32(length)
+        array := self.new_id()
+        self.add_global(instr(OP_TYPE_ARRAY, ops3(array, f, len)))
+        ptr_array := self.new_id()
+        self.add_global(instr(OP_TYPE_POINTER, ops3(ptr_array, STORAGE_WORKGROUP, array)))
+        id := self.new_id()
+        self.add_global(instr(OP_VARIABLE, ops3(ptr_array, id, STORAGE_WORKGROUP)))
+        return id
+    }
+
+    // A pointer to element `index` of the f32 workgroup array `shared`.
+    pub fun shared_element_f32(mut self, shared: u32, index: u32) -> u32 {
+        result := self.ptr_wg_f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_ACCESS_CHAIN, ops4(result, id, shared, index)))
+        return id
+    }
+
+    // A function-local u32 variable starting at the constant `initial`. Declare these first in the entry
+    // block of a function, before any other instruction of that block.
+    pub fun local_u32(mut self, initial: u32) -> u32 {
+        result := self.ptr_fn_u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_VARIABLE, ops4(result, id, STORAGE_FUNCTION, initial)))
+        return id
+    }
+
+    // A barrier for the invocations of one workgroup: none passes it before all have reached it, and the
+    // memory they wrote to workgroup memory is visible afterwards.
+    pub fun barrier_workgroup(mut self) {
+        scope := self.const_u32(SCOPE_WORKGROUP)
+        semantics := self.const_u32(SEMANTICS_WORKGROUP_BARRIER)
+        self.add_function(instr(OP_CONTROL_BARRIER, ops3(scope, scope, semantics)))
+    }
+
+    // The compute entry point `function` (named "main") with the given interface variables and a local size
+    // of `local_x` x 1 x 1 invocations.
+    pub fun entry_point(mut self, function: u32, interface: Vec<u32>, local_x: u32) {
+        mut name: Vec<u32> = Vec()
+        name.push(EXECUTION_MODEL_GLCOMPUTE)
+        name.push(function)
+        name.push(NAME_MAIN_WORD)
+        name.push(0)
+        mut i: u64 = 0
+        while i < interface.len() {
+            name.push(interface[i])
+            i += 1
+        }
+        self.add_header(instr(OP_ENTRY_POINT, name))
+        self.add_header(instr(OP_EXECUTION_MODE, ops5(function, EXECUTION_MODE_LOCAL_SIZE, local_x, 1, 1)))
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Functions and blocks
+
+    // Starts the entry function (`void main()`) with its first block. Returns the function id.
+    pub fun begin_main(mut self) -> u32 {
+        void := self.void_type()
+        fn_type := self.fn_void_type()
+        function := self.new_id()
+        self.add_function(instr(OP_FUNCTION, ops4(void, function, 0, fn_type)))
+        first := self.new_id()
+        self.add_function(instr(OP_LABEL, ops1(first)))
+        return function
+    }
+
+    pub fun end_function(mut self) {
+        self.add_function(instr(OP_FUNCTION_END, no_ops()))
+    }
+
+    // Places the block `label` (an id from `new_id`) at this point of the function.
+    pub fun label_id(mut self, label: u32) {
+        self.add_function(instr(OP_LABEL, ops1(label)))
+    }
+
+    pub fun branch(mut self, target: u32) {
+        self.add_function(instr(OP_BRANCH, ops1(target)))
+    }
+
+    // Declares the merge block of the next conditional branch. Must directly precede `branch_if`.
+    pub fun selection_merge(mut self, merge: u32) {
+        self.add_function(instr(OP_SELECTION_MERGE, ops2(merge, 0)))
+    }
+
+    pub fun branch_if(mut self, condition: u32, when_true: u32, when_false: u32) {
+        self.add_function(instr(OP_BRANCH_CONDITIONAL, ops3(condition, when_true, when_false)))
+    }
+
+    // Declares the merge and continue blocks of the loop whose header is the current block. Must directly
+    // precede the loop's conditional branch.
+    pub fun loop_merge(mut self, merge: u32, continue_block: u32) {
+        self.add_function(instr(OP_LOOP_MERGE, ops3(merge, continue_block, 0)))
+    }
+
+    pub fun ret(mut self) {
+        self.add_function(instr(OP_RETURN, no_ops()))
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Values
+
+    // `pointer` to `value`: the u32 stored at the pointer's address.
+    pub fun load_u32(mut self, pointer: u32) -> u32 {
+        t := self.u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOAD, ops3(t, id, pointer)))
+        return id
+    }
+
+    pub fun store_u32(mut self, pointer: u32, value: u32) {
+        self.add_function(instr(OP_STORE, ops2(pointer, value)))
+    }
+
+    // A pointer to element `index` of the buffer variable `buffer` (the struct member 0 is the array).
+    pub fun element(mut self, buffer: u32, index: u32) -> u32 {
+        result := self.ptr_sb_u32_type()
+        zero := self.const_u32(0)
+        id := self.new_id()
+        mut operands: Vec<u32> = Vec()
+        operands.push(result)
+        operands.push(id)
+        operands.push(buffer)
+        operands.push(zero)
+        operands.push(index)
+        self.add_function(instr(OP_ACCESS_CHAIN, operands))
+        return id
+    }
+
+    // The component number `index` (a literal, 0 to 2) of the uvec3 variable `vector`, as a pointer to a u32 input.
+    pub fun component(mut self, vector: u32, index: u32) -> u32 {
+        result := self.ptr_input_u32_type()
+        constant := self.const_u32(index)
+        id := self.new_id()
+        self.add_function(instr(OP_ACCESS_CHAIN, ops4(result, id, vector, constant)))
+        return id
+    }
+
+    // The number of elements of the runtime array in member `member` of the buffer `buffer`.
+    pub fun array_length(mut self, buffer: u32, member: u32) -> u32 {
+        t := self.u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_ARRAY_LENGTH, ops4(t, id, buffer, member)))
+        return id
+    }
+
+    fun binary_u32(mut self, opcode: u32, a: u32, b: u32) -> u32 {
+        t := self.u32_type()
+        id := self.new_id()
+        self.add_function(instr(opcode, ops4(t, id, a, b)))
+        return id
+    }
+
+    fun compare(mut self, opcode: u32, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(opcode, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun add(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_IADD, a, b)
+    }
+
+    pub fun sub(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_ISUB, a, b)
+    }
+
+    pub fun mul(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_IMUL, a, b)
+    }
+
+    pub fun udiv(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_UDIV, a, b)
+    }
+
+    pub fun umod(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_UMOD, a, b)
+    }
+
+    pub fun and(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_BITWISE_AND, a, b)
+    }
+
+    pub fun or(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_BITWISE_OR, a, b)
+    }
+
+    pub fun xor(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_BITWISE_XOR, a, b)
+    }
+
+    pub fun shl(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_SHIFT_LEFT_LOGICAL, a, b)
+    }
+
+    pub fun shr(mut self, a: u32, b: u32) -> u32 {
+        return self.binary_u32(OP_SHIFT_RIGHT_LOGICAL, a, b)
+    }
+
+    // Comparisons of unsigned values; they give a bool.
+    pub fun eq(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_IEQUAL, a, b)
+    }
+
+    pub fun ne(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_INOT_EQUAL, a, b)
+    }
+
+    pub fun ult(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_ULESS_THAN, a, b)
+    }
+
+    pub fun ule(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_ULESS_THAN_EQUAL, a, b)
+    }
+
+    pub fun ugt(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_UGREATER_THAN, a, b)
+    }
+
+    pub fun uge(mut self, a: u32, b: u32) -> u32 {
+        return self.compare(OP_UGREATER_THAN_EQUAL, a, b)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // 32-bit floats (IEEE binary32). Values are passed as their bit patterns, e.g. 2.5 is 0x40200000.
+
+    pub fun f32_type(mut self) -> u32 {
+        when self.f32_t == 0 {
+            id := self.new_id()
+            self.f32_t = id
+            self.add_global(instr(OP_TYPE_FLOAT, ops2(id, 32)))
+        }
+        return self.f32_t
+    }
+
+    // A float constant given by its bit pattern. Equal constants are shared.
+    pub fun const_f32_bits(mut self, bits: u32) -> u32 {
+        t := self.f32_type()
+        mut i: u64 = 0
+        while i < self.fconst_values.len() {
+            when self.fconst_values[i] == bits {
+                return self.fconst_ids[i]
+            }
+            i += 1
+        }
+        id := self.new_id()
+        self.add_global(instr(OP_CONSTANT, ops3(t, id, bits)))
+        self.fconst_values.push(bits)
+        self.fconst_ids.push(id)
+        return id
+    }
+
+    // The block of a storage buffer of f32: a runtime array with a stride of 4, in a struct with offset 0.
+    fun block_f32_type(mut self) -> u32 {
+        when self.block_f32_t == 0 {
+            f := self.f32_type()
+            rta := self.new_id()
+            self.add_global(instr(OP_TYPE_RUNTIME_ARRAY, ops2(rta, f)))
+            self.add_annotation(instr(OP_DECORATE, ops3(rta, DECORATION_ARRAY_STRIDE, 4)))
+            id := self.new_id()
+            self.block_f32_t = id
+            self.add_global(instr(OP_TYPE_STRUCT, ops2(id, rta)))
+            self.add_annotation(instr(OP_DECORATE, ops2(id, DECORATION_BLOCK)))
+            self.add_annotation(instr(OP_MEMBER_DECORATE, ops4(id, 0, DECORATION_OFFSET, 0)))
+        }
+        return self.block_f32_t
+    }
+
+    fun ptr_block_f32_type(mut self) -> u32 {
+        when self.ptr_block_f32_t == 0 {
+            block := self.block_f32_type()
+            id := self.new_id()
+            self.ptr_block_f32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_STORAGE_BUFFER, block)))
+        }
+        return self.ptr_block_f32_t
+    }
+
+    pub fun ptr_sb_f32_type(mut self) -> u32 {
+        when self.ptr_sb_f32_t == 0 {
+            f := self.f32_type()
+            id := self.new_id()
+            self.ptr_sb_f32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_STORAGE_BUFFER, f)))
+        }
+        return self.ptr_sb_f32_t
+    }
+
+    // A storage buffer of f32 in descriptor set 0 at `binding`, like `storage_buffer` for u32.
+    pub fun storage_buffer_f32(mut self, binding: u32) -> u32 {
+        ptr := self.ptr_block_f32_type()
+        id := self.new_id()
+        self.add_global(instr(OP_VARIABLE, ops3(ptr, id, STORAGE_STORAGE_BUFFER)))
+        self.add_annotation(instr(OP_DECORATE, ops3(id, DECORATION_DESCRIPTOR_SET, 0)))
+        self.add_annotation(instr(OP_DECORATE, ops3(id, DECORATION_BINDING, binding)))
+        return id
+    }
+
+    // A pointer to element `index` of the f32 buffer `buffer`.
+    pub fun element_f32(mut self, buffer: u32, index: u32) -> u32 {
+        result := self.ptr_sb_f32_type()
+        zero := self.const_u32(0)
+        id := self.new_id()
+        mut operands: Vec<u32> = Vec()
+        operands.push(result)
+        operands.push(id)
+        operands.push(buffer)
+        operands.push(zero)
+        operands.push(index)
+        self.add_function(instr(OP_ACCESS_CHAIN, operands))
+        return id
+    }
+
+    pub fun load_f32(mut self, pointer: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOAD, ops3(t, id, pointer)))
+        return id
+    }
+
+    pub fun store_f32(mut self, pointer: u32, value: u32) {
+        self.add_function(instr(OP_STORE, ops2(pointer, value)))
+    }
+
+    pub fun fadd(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FADD, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fmul(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FMUL, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fsub(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FSUB, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fdiv(mut self, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FDIV, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun fnegate(mut self, a: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_FNEGATE, ops3(t, id, a)))
+        return id
+    }
+
+    pub fun glsl_ext_id(mut self) -> u32 {
+        when self.glsl_id == 0 {
+            id := self.new_id()
+            mut ops := Vec<u32>()
+            ops.push(id)
+            ops.push(1280527431 as u32)
+            ops.push(1685353262 as u32)
+            ops.push(808793134 as u32)
+            ops.push(0 as u32)
+            self.add_header(instr(OP_EXT_INST_IMPORT, ops))
+            self.glsl_id = id
+        }
+        return self.glsl_id
+    }
+
+    pub fun glsl_f1(mut self, op: u32, a: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun glsl_f2(mut self, op: u32, a: u32, b: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        ops.push(b)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun glsl_f3(mut self, op: u32, a: u32, b: u32, c: u32) -> u32 {
+        t := self.f32_type()
+        ext := self.glsl_ext_id()
+        id := self.new_id()
+        mut ops := Vec<u32>()
+        ops.push(t)
+        ops.push(id)
+        ops.push(ext)
+        ops.push(op)
+        ops.push(a)
+        ops.push(b)
+        ops.push(c)
+        self.add_function(instr(OP_EXT_INST, ops))
+        return id
+    }
+
+    pub fun fabs(mut self, a: u32) -> u32 { return self.glsl_f1(4 as u32, a) }
+    pub fun ffloor(mut self, a: u32) -> u32 { return self.glsl_f1(8 as u32, a) }
+    pub fun fsin(mut self, a: u32) -> u32 { return self.glsl_f1(13 as u32, a) }
+    pub fun fcos(mut self, a: u32) -> u32 { return self.glsl_f1(14 as u32, a) }
+    pub fun fsqrt(mut self, a: u32) -> u32 { return self.glsl_f1(31 as u32, a) }
+    pub fun fmin(mut self, a: u32, b: u32) -> u32 { return self.glsl_f2(37 as u32, a, b) }
+    pub fun fmax(mut self, a: u32, b: u32) -> u32 { return self.glsl_f2(40 as u32, a, b) }
+    pub fun fclamp(mut self, a: u32, lo: u32, hi: u32) -> u32 { return self.glsl_f3(43 as u32, a, lo, hi) }
+
+    fun fcompare(mut self, opcode: u32, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(opcode, ops4(t, id, a, b)))
+        return id
+    }
+
+    // Ordered float comparisons; they give a bool.
+    pub fun feq(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_EQUAL, a, b)
+    }
+
+    pub fun fne(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_NOT_EQUAL, a, b)
+    }
+
+    pub fun flt(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_LESS_THAN, a, b)
+    }
+
+    pub fun fle(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_LESS_THAN_EQUAL, a, b)
+    }
+
+    pub fun fgt(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_GREATER_THAN, a, b)
+    }
+
+    pub fun fge(mut self, a: u32, b: u32) -> u32 {
+        return self.fcompare(OP_FORD_GREATER_THAN_EQUAL, a, b)
+    }
+
+    // Logical operations on bools (both operands are evaluated; the kernel language has no side effects).
+    pub fun logical_and(mut self, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_AND, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun logical_or(mut self, a: u32, b: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_OR, ops4(t, id, a, b)))
+        return id
+    }
+
+    pub fun logical_not(mut self, a: u32) -> u32 {
+        t := self.bool_type()
+        id := self.new_id()
+        self.add_function(instr(OP_LOGICAL_NOT, ops3(t, id, a)))
+        return id
+    }
+
+    // Conversions between u32 and f32 (round toward zero from float to unsigned).
+    pub fun to_u32(mut self, a: u32) -> u32 {
+        t := self.u32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_CONVERT_F_TO_U, ops3(t, id, a)))
+        return id
+    }
+
+    pub fun to_f32(mut self, a: u32) -> u32 {
+        t := self.f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_CONVERT_U_TO_F, ops3(t, id, a)))
+        return id
+    }
+
+    pub fun ptr_fn_f32_type(mut self) -> u32 {
+        when self.ptr_fn_f32_t == 0 {
+            f := self.f32_type()
+            id := self.new_id()
+            self.ptr_fn_f32_t = id
+            self.add_global(instr(OP_TYPE_POINTER, ops3(id, STORAGE_FUNCTION, f)))
+        }
+        return self.ptr_fn_f32_t
+    }
+
+    // A function-local f32 variable starting at the constant `initial` (same placement rule as `local_u32`).
+    pub fun local_f32(mut self, initial: u32) -> u32 {
+        result := self.ptr_fn_f32_type()
+        id := self.new_id()
+        self.add_function(instr(OP_VARIABLE, ops4(result, id, STORAGE_FUNCTION, initial)))
+        return id
+    }
+    // ---------------------------------------------------------------------------------------------------
+    // Result
+
+    // The words of the module, with the header (magic, version, generator, bound, schema) in front.
+    pub fun finish(self) -> Vec<u32> {
+        mut out: Vec<u32> = Vec()
+        out.push(SPIRV_MAGIC)
+        out.push(SPIRV_VERSION_1_3)
+        out.push(0)
+        out.push(self.next + 1)
+        out.push(0)
+        out = append_all(out, self.header.clone())
+        out = append_all(out, self.annotations.clone())
+        out = append_all(out, self.globals.clone())
+        out = append_all(out, self.functions.clone())
+        return out
+    }
+}
+
+static_assert(SPIRV_MAGIC == (119734787 as u32), "SPIR-V magic must be 0x07230203")
+static_assert(SPIRV_VERSION_1_3 == (66304 as u32), "SPIR-V version 1.3 must be 0x00010300")
+
+#[test]
+fun test_spirv_header_and_id_allocation() {
+    mut m := Module::new()
+    id1 := m.new_id()
+    id2 := m.new_id()
+    assert(id1 == (1 as u32) && id2 == (2 as u32))
+    words := m.finish()
+    assert(words.len() >= (5 as u64))
+    assert(words[0] == SPIRV_MAGIC)
+    assert(words[1] == SPIRV_VERSION_1_3)
+    assert(words[3] == (3 as u32))
+}
+
+#[test]
+fun test_spirv_type_deduplication() {
+    mut m := Module::new()
+    u1 := m.u32_type()
+    u2 := m.u32_type()
+    f1 := m.f32_type()
+    f2 := m.f32_type()
+    assert(u1 == u2)
+    assert(f1 == f2)
+    assert(u1 != f1)
+}

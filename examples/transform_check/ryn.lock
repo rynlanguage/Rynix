@@ -1,0 +1,12 @@
+lock_version: 1
+root: rynix-transform-check
+packages:
+- parent: rynix
+  name: rgpu
+  version: 0.2.2
+  source: registry:https://pods.ryn-lang.xyz
+  checksum: 335f58a4636f9e17a623d592ad2e82bb8f4f053dff9e33a73c9c7881c061ec1b
+- parent: rynix-transform-check
+  name: rynix
+  version: 0.3.14
+  source: path:../..

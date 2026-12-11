@@ -1,0 +1,270 @@
+// Slang (.slang) shader compiler integration for Ryn-gpu (`rgpu::slang`).
+// Compiles .slang files or source strings to SPIR-V words via `slangc` (Vulkan SDK)
+// for compute, vertex, and fragment stages, ready for `gpu.compute_words(...)` or Vulkan modules.
+
+use std::fs
+use std::process
+use std::system
+use rgpu::memory
+use rgpu::vk
+
+type SlangWinOpenFn = extern "C" fun(*u8, u32, u32, *u8, u32, u32, *u8) -> *u8
+type SlangWinSizeFn = extern "C" fun(*u8, *u64) -> i32
+type SlangWinReadFn = extern "C" fun(*u8, *u8, u32, *u32, *u8) -> i32
+type SlangWinCloseFn = extern "C" fun(*u8) -> i32
+type SlangWinWideFn = extern "C" fun(u32, u32, *u8, i32, *u8, i32) -> i32
+
+type SlangPosixOpenFn = extern "C" fun(*u8, *u8) -> *u8
+type SlangPosixSeekFn = extern "C" fun(*u8, i64, i32) -> i32
+type SlangPosixTellFn = extern "C" fun(*u8) -> i64
+type SlangPosixReadFn = extern "C" fun(*u8, u64, u64, *u8) -> u64
+type SlangPosixCloseFn = extern "C" fun(*u8) -> i32
+
+pub struct SlangCompiled {
+    pub words: Vec<u32>,
+    pub error: String,
+}
+
+extend SlangCompiled {
+    pub fun ok(self) -> bool {
+        return self.error.is_empty() && self.words.len() > (0 as u64)
+    }
+}
+
+fun to_cstr_buf(text: String) -> u64 {
+    n := text.len()
+    buf := memory::alloc(n + (1 as u64))
+    mut i: u64 = 0
+    while i < n {
+        memory::put8(buf, i, text.byte_at(i) as u8)
+        i += (1 as u64)
+    }
+    memory::put8(buf, n, 0 as u8)
+    return buf
+}
+
+fun read_spv_windows(path: String) -> Vec<u32> {
+    mut words := Vec<u32>()
+    kernel := load_library("kernel32.dll")
+    when pointer_is_null(kernel) { return words }
+    convert := load_symbol(kernel, "MultiByteToWideChar") as SlangWinWideFn
+    open_fn := load_symbol(kernel, "CreateFileW") as SlangWinOpenFn
+    size_fn := load_symbol(kernel, "GetFileSizeEx") as SlangWinSizeFn
+    read_fn := load_symbol(kernel, "ReadFile") as SlangWinReadFn
+    close_fn := load_symbol(kernel, "CloseHandle") as SlangWinCloseFn
+
+    narrow := to_cstr_buf(path.clone())
+    nlen := (path.len() + (1 as u64)) as i32
+    wide := memory::alloc((path.len() + (1 as u64)) * (2 as u64))
+    wlen := convert(65001 as u32, 0 as u32, narrow as *u8, nlen, wide as *u8, nlen)
+    memory::release(narrow)
+    when wlen == 0 {
+        memory::release(wide)
+        unload_library(kernel)
+        return words
+    }
+
+    handle := open_fn(wide as *u8, 2147483648 as u32, 1 as u32, 0 as *u8, 3 as u32, 128 as u32, 0 as *u8)
+    memory::release(wide)
+    when (handle as u64) == (18446744073709551615 as u64) {
+        unload_library(kernel)
+        return words
+    }
+
+    mut length: u64 = 0
+    mut count: u32 = 0
+    when size_fn(handle, &raw mut length) != 0 && length >= (4 as u64) && (length % (4 as u64)) == (0 as u64) {
+        buf := memory::alloc(length)
+        when buf != (0 as u64) {
+            when read_fn(handle, buf as *u8, length as u32, &raw mut count, 0 as *u8) != 0 && (count as u64) == length {
+                word_count := length / (4 as u64)
+                mut i: u64 = 0
+                while i < word_count {
+                    words.push(memory::get32(buf, i * (4 as u64)))
+                    i += (1 as u64)
+                }
+            }
+            memory::release(buf)
+        }
+    }
+    _ := close_fn(handle)
+    unload_library(kernel)
+    return words
+}
+
+fun read_spv_posix(path: String) -> Vec<u32> {
+    mut words := Vec<u32>()
+    libc := load_library("libc.so.6")
+    when pointer_is_null(libc) { return words }
+    fopen_fn := load_symbol(libc, "fopen") as SlangPosixOpenFn
+    fseek_fn := load_symbol(libc, "fseek") as SlangPosixSeekFn
+    ftell_fn := load_symbol(libc, "ftell") as SlangPosixTellFn
+    fread_fn := load_symbol(libc, "fread") as SlangPosixReadFn
+    fclose_fn := load_symbol(libc, "fclose") as SlangPosixCloseFn
+
+    pbuf := to_cstr_buf(path)
+    mbuf := to_cstr_buf(String("rb"))
+    fp := fopen_fn(pbuf as *u8, mbuf as *u8)
+    memory::release(pbuf)
+    memory::release(mbuf)
+    when pointer_is_null(fp) {
+        unload_library(libc)
+        return words
+    }
+
+    _ := fseek_fn(fp, 0 as i64, 2)
+    sz := ftell_fn(fp)
+    _ := fseek_fn(fp, 0 as i64, 0)
+    when sz >= (4 as i64) && (sz % (4 as i64)) == (0 as i64) {
+        length := sz as u64
+        buf := memory::alloc(length)
+        when buf != (0 as u64) {
+            got := fread_fn(buf as *u8, 1 as u64, length, fp)
+            when got == length {
+                word_count := length / (4 as u64)
+                mut i: u64 = 0
+                while i < word_count {
+                    words.push(memory::get32(buf, i * (4 as u64)))
+                    i += (1 as u64)
+                }
+            }
+            memory::release(buf)
+        }
+    }
+    _ := fclose_fn(fp)
+    unload_library(libc)
+    return words
+}
+
+pub fun read_spv_words(path: String) -> Vec<u32> {
+    when system::os() == "linux" {
+        return read_spv_posix(path)
+    }
+    return read_spv_windows(path)
+}
+
+pub fun available() -> bool {
+    mut args := Vec<String>()
+    args.push(String("-v"))
+    res := process::run_capture_args("slangc", args)
+    return res.exit_code == 0
+}
+
+pub fun compile_file(path: String, stage: String, entry: String) -> SlangCompiled {
+    when !fs::is_file(path.clone()) {
+        return SlangCompiled { words: Vec<u32>(), error: "slang file not found: {path}" }
+    }
+    out_spv := String("{path}.tmp.spv")
+    mut args := Vec<String>()
+    args.push(path)
+    args.push(String("-target"))
+    args.push(String("spirv"))
+    args.push(String("-profile"))
+    args.push(String("spirv_1_3"))
+    args.push(String("-stage"))
+    args.push(stage)
+    args.push(String("-entry"))
+    args.push(entry)
+    args.push(String("-o"))
+    args.push(out_spv.clone())
+
+    res := process::run_capture_args("slangc", args)
+    when res.exit_code != 0 {
+        _ := fs::remove_file(out_spv)
+        mut msg := res.stderr.clone()
+        when msg.is_empty() {
+            msg = res.stdout.clone()
+        }
+        when msg.is_empty() {
+            msg = String("slangc failed")
+        }
+        return SlangCompiled { words: Vec<u32>(), error: msg }
+    }
+
+    words := read_spv_words(out_spv.clone())
+    _ := fs::remove_file(out_spv)
+    when words.len() == (0 as u64) {
+        return SlangCompiled { words: words, error: String("slangc produced empty SPIR-V output") }
+    }
+    return SlangCompiled { words: words, error: String("") }
+}
+
+pub fun compile_source(source: String, stage: String, entry: String) -> SlangCompiled {
+    tmp_path := String(".rgpu_tmp_shader.slang")
+    when !fs::write(tmp_path.clone(), source) {
+        return SlangCompiled { words: Vec<u32>(), error: String("failed to write temporary .slang file") }
+    }
+    compiled := compile_file(tmp_path.clone(), stage, entry)
+    _ := fs::remove_file(tmp_path)
+    return compiled
+}
+
+pub fun compile_compute(path: String, entry: String) -> SlangCompiled {
+    return compile_file(path, String("compute"), entry)
+}
+
+pub fun compile_vertex(path: String, entry: String) -> SlangCompiled {
+    return compile_file(path, String("vertex"), entry)
+}
+
+pub fun compile_fragment(path: String, entry: String) -> SlangCompiled {
+    return compile_file(path, String("fragment"), entry)
+}
+
+pub fun compile_compute_source(source: String, entry: String) -> SlangCompiled {
+    return compile_source(source, String("compute"), entry)
+}
+
+pub fun compile_vertex_source(source: String, entry: String) -> SlangCompiled {
+    return compile_source(source, String("vertex"), entry)
+}
+
+pub fun compile_fragment_source(source: String, entry: String) -> SlangCompiled {
+    return compile_source(source, String("fragment"), entry)
+}
+
+#[test]
+fun test_slang_compile_and_run_on_gpu() {
+    when !available() {
+        return
+    }
+    src := String("
+[[vk::binding(0, 0)]]
+RWStructuredBuffer<uint> data;
+
+[shader(\"compute\")]
+[numthreads(64, 1, 1)]
+void computeMain(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    uint count = 0;
+    uint stride = 0;
+    data.GetDimensions(count, stride);
+    if (i < count) {
+        data[i] = data[i] * 3 + 7;
+    }
+}
+")
+    compiled := compile_compute_source(src, String("computeMain"))
+    assert(compiled.ok())
+    assert(compiled.words[0] == (119734787 as u32))
+
+    gpu := vk::open()
+    when gpu.ok() {
+        buf := gpu.buffer(256 as u64)
+        assert(buf.ok())
+        host := memory::alloc(256 as u64)
+        mut i: u64 = 0
+        while i < (64 as u64) {
+            memory::put32(host, i * (4 as u64), i as u32)
+            i += (1 as u64)
+        }
+        assert(gpu.upload(buf.handle, 256 as u64, host).is_empty())
+        pipe := gpu.compute_words(compiled.words, 1 as u32)
+        assert(pipe.ok())
+        assert(pipe.run(buf.handle, 256 as u64, 1 as u64).is_empty())
+        assert(gpu.download(buf.handle, 256 as u64, host).is_empty())
+        assert(memory::get32(host, 0 as u64) == (7 as u32))
+        assert(memory::get32(host, 40 as u64) == (37 as u32))
+        memory::release(host)
+    }
+}

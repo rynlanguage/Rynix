@@ -1,0 +1,200 @@
+// In-memory and optional disk-backed SHA-256 SPIR-V kernel cache for ryn-gpu.
+// Avoids re-lexing, re-parsing, and re-generating SPIR-V when the same kernel
+// source is compiled repeatedly across calls or runs.
+
+use std::fs
+use std::sha256
+use rgpu::compiler
+
+pub struct KernelCache {
+    pub cache_dir: String,
+    pub hashes: Vec<String>,
+    pub words_list: Vec<Vec<u32>>,
+    pub bindings_list: Vec<u32>,
+    pub hits: u64,
+    pub disk_hits: u64,
+    pub misses: u64,
+}
+
+fun encode_spv_cache(bindings: u32, words: Vec<u32>) -> String {
+    mut out := String(bindings)
+    out.append("\n")
+    mut i: u64 = 0 as u64
+    while i < words.len() {
+        when i > (0 as u64) {
+            out.append(" ")
+        }
+        out.append(String(words[i]))
+        i += 1 as u64
+    }
+    return out
+}
+
+fun parse_u32_token(s: String) -> i64 {
+    trimmed := s.trim()
+    when trimmed.is_empty() {
+        return -1 as i64
+    }
+    mut acc: i64 = 0 as i64
+    mut i: u64 = 0 as u64
+    while i < trimmed.len() {
+        b := trimmed.byte_at(i) as i64
+        when b < (48 as i64) || b > (57 as i64) {
+            return -1 as i64
+        }
+        acc = acc * (10 as i64) + (b - (48 as i64))
+        i += 1 as u64
+    }
+    return acc
+}
+
+fun decode_spv_packet(text: String) -> Vec<u32> {
+    mut packet := Vec<u32>()
+    lines := text.split("\n")
+    when lines.len() < (2 as u64) {
+        return packet
+    }
+    bind_val := parse_u32_token(lines[0].clone())
+    when bind_val < (0 as i64) {
+        return packet
+    }
+    packet.push(bind_val as u32)
+    parts := lines[1].trim().split(" ")
+    for part in parts {
+        trimmed := part.trim()
+        when trimmed.is_empty() {
+            continue
+        }
+        val := parse_u32_token(trimmed)
+        when val < (0 as i64) {
+            return Vec<u32>()
+        }
+        packet.push(val as u32)
+    }
+    when packet.len() < (2 as u64) {
+        return Vec<u32>()
+    }
+    return packet
+}
+
+extend KernelCache {
+    pub fun new() -> KernelCache {
+        return KernelCache {
+            cache_dir: String(""),
+            hashes: Vec<String>(),
+            words_list: Vec<Vec<u32>>(),
+            bindings_list: Vec<u32>(),
+            hits: 0 as u64,
+            disk_hits: 0 as u64,
+            misses: 0 as u64,
+        }
+    }
+
+    pub fun with_dir(dir: str) -> KernelCache {
+        d := String(dir)
+        when !d.is_empty() {
+            _ := fs::create_dir_all(d.clone())
+        }
+        return KernelCache {
+            cache_dir: d,
+            hashes: Vec<String>(),
+            words_list: Vec<Vec<u32>>(),
+            bindings_list: Vec<u32>(),
+            hits: 0 as u64,
+            disk_hits: 0 as u64,
+            misses: 0 as u64,
+        }
+    }
+
+    pub fun len(self) -> u64 => self.hashes.len()
+
+    pub fun clear_memory(mut self) {
+        self.hashes = Vec<String>()
+        self.words_list = Vec<Vec<u32>>()
+        self.bindings_list = Vec<u32>()
+        self.hits = 0 as u64
+        self.disk_hits = 0 as u64
+        self.misses = 0 as u64
+    }
+
+    pub fun clear(mut self) {
+        self.clear_memory()
+    }
+
+    fun disk_path(self, digest: String) -> String {
+        mut path := self.cache_dir.clone()
+        when !path.ends_with("/") && !path.ends_with("\\") {
+            path.append("/")
+        }
+        path.append(digest)
+        path.append(".spv")
+        return path
+    }
+
+    pub fun compile_cached(mut self, source: String) -> compiler::Compiled {
+        digest := sha256::hash_str(source.clone())
+        mut i: u64 = 0 as u64
+        while i < self.hashes.len() {
+            when self.hashes[i] == digest {
+                self.hits += 1 as u64
+                return compiler::Compiled {
+                    words: self.words_list[i].clone(),
+                    bindings: self.bindings_list[i],
+                    error: String(""),
+                }
+            }
+            i += 1 as u64
+        }
+
+        when !self.cache_dir.is_empty() {
+            dpath := self.disk_path(digest.clone())
+            when fs::is_file(dpath.clone()) {
+                txt := fs::read_file(dpath)
+                packet := decode_spv_packet(txt)
+                when packet.len() >= (2 as u64) {
+                    bindings := packet[0]
+                    mut loaded_words := Vec<u32>()
+                    mut wi: u64 = 1 as u64
+                    while wi < packet.len() {
+                        loaded_words.push(packet[wi])
+                        wi += 1 as u64
+                    }
+                    self.disk_hits += 1 as u64
+                    self.hashes.push(digest)
+                    self.words_list.push(loaded_words.clone())
+                    self.bindings_list.push(bindings)
+                    return compiler::Compiled {
+                        words: loaded_words,
+                        bindings: bindings,
+                        error: String(""),
+                    }
+                }
+            }
+        }
+
+        self.misses += 1 as u64
+        compiled := compiler::compile(source)
+        when compiled.error.is_empty() {
+            when !self.cache_dir.is_empty() {
+                dpath := self.disk_path(digest.clone())
+                encoded := encode_spv_cache(compiled.bindings, compiled.words.clone())
+                ok := fs::write(dpath, encoded)
+            }
+            self.hashes.push(digest)
+            self.words_list.push(compiled.words.clone())
+            self.bindings_list.push(compiled.bindings)
+        }
+        return compiled
+    }
+}
+
+#[test]
+fun test_kernel_cache_hits_and_misses() {
+    mut kc := KernelCache::new()
+    src := String("kernel k(a: u32[]) { i := global_id() when i < len(a) { a[i] = a[i] + 1 } }")
+    c1 := kc.compile_cached(src.clone())
+    c2 := kc.compile_cached(src)
+    assert(c1.error.is_empty() && c2.error.is_empty())
+    assert(c1.words.len() == c2.words.len())
+    assert(kc.misses == (1 as u64) && kc.hits == (1 as u64))
+}

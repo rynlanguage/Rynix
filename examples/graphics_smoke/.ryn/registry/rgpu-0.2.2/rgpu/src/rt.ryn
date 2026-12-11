@@ -1,0 +1,807 @@
+// Compute-shader raytracing module for Ryn-gpu (`rgpu::rt`).
+// Builds a SPIR-V compute raytracer via `rgpu::compiler` and executes it on any Vulkan 1.1+ GPU.
+
+use std::fs
+use rgpu::vk
+use rgpu::compiler
+use rgpu::memory
+
+pub struct RtSphere {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub reflectivity: f32,
+}
+
+pub struct RtBox {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub reflectivity: f32,
+}
+
+pub struct RtScene {
+    pub width: u32,
+    pub height: u32,
+    pub cam_x: f32,
+    pub cam_y: f32,
+    pub cam_z: f32,
+    pub look_x: f32,
+    pub look_y: f32,
+    pub look_z: f32,
+    pub light_x: f32,
+    pub light_y: f32,
+    pub light_z: f32,
+    pub floor_enabled: bool,
+    pub floor_y: f32,
+    pub floor_reflectivity: f32,
+    pub jitter_x: f32,
+    pub jitter_y: f32,
+    pub spheres: Vec<RtSphere>,
+    pub boxes: Vec<RtBox>,
+}
+
+extend RtScene {
+    pub fun new(width: u32, height: u32) -> RtScene {
+        return RtScene {
+            width: width,
+            height: height,
+            cam_x: 0.0,
+            cam_y: 1.4,
+            cam_z: 4.5,
+            look_x: 0.0,
+            look_y: 0.7,
+            look_z: 0.0,
+            light_x: 0.6,
+            light_y: 1.0,
+            light_z: 0.5,
+            floor_enabled: true,
+            floor_y: 0.0,
+            floor_reflectivity: 0.22,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            spheres: Vec<RtSphere>(),
+            boxes: Vec<RtBox>(),
+        }
+    }
+
+    pub fun set_camera(mut self, cx: f32, cy: f32, cz: f32, lx: f32, ly: f32, lz: f32) {
+        self.cam_x = cx
+        self.cam_y = cy
+        self.cam_z = cz
+        self.look_x = lx
+        self.look_y = ly
+        self.look_z = lz
+    }
+
+    pub fun set_light(mut self, lx: f32, ly: f32, lz: f32) {
+        self.light_x = lx
+        self.light_y = ly
+        self.light_z = lz
+    }
+
+    pub fun set_floor(mut self, enabled: bool, y: f32, reflectivity: f32) {
+        self.floor_enabled = enabled
+        self.floor_y = y
+        self.floor_reflectivity = reflectivity
+    }
+
+    pub fun set_jitter(mut self, jx: f32, jy: f32) {
+        self.jitter_x = jx
+        self.jitter_y = jy
+    }
+
+    pub fun add_sphere(mut self, x: f32, y: f32, z: f32, radius: f32, r: f32, g: f32, b: f32, reflectivity: f32) {
+        self.spheres.push(RtSphere {
+            x: x,
+            y: y,
+            z: z,
+            radius: radius,
+            r: r,
+            g: g,
+            b: b,
+            reflectivity: reflectivity,
+        })
+    }
+
+    pub fun add_box(mut self, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32, r: f32, g: f32, b: f32, reflectivity: f32) {
+        self.boxes.push(RtBox {
+            min_x: min_x,
+            min_y: min_y,
+            min_z: min_z,
+            max_x: max_x,
+            max_y: max_y,
+            max_z: max_z,
+            r: r,
+            g: g,
+            b: b,
+            reflectivity: reflectivity,
+        })
+    }
+
+    pub fun clear_objects(mut self) {
+        self.spheres = Vec<RtSphere>()
+        self.boxes = Vec<RtBox>()
+    }
+
+    pub fun clone(self) -> RtScene {
+        return RtScene {
+            width: self.width,
+            height: self.height,
+            cam_x: self.cam_x,
+            cam_y: self.cam_y,
+            cam_z: self.cam_z,
+            look_x: self.look_x,
+            look_y: self.look_y,
+            look_z: self.look_z,
+            light_x: self.light_x,
+            light_y: self.light_y,
+            light_z: self.light_z,
+            floor_enabled: self.floor_enabled,
+            floor_y: self.floor_y,
+            floor_reflectivity: self.floor_reflectivity,
+            jitter_x: self.jitter_x,
+            jitter_y: self.jitter_y,
+            spheres: self.spheres.clone(),
+            boxes: self.boxes.clone(),
+        }
+    }
+}
+
+fun put_f32(base: u64, index: u64, value: f32) {
+    p := (base + index * (4 as u64)) as *f32
+    *p = value
+}
+
+pub fun raytrace_kernel_source() -> String {
+    return String("
+kernel raytrace(scene: f32[], out: u32[]) {
+    idx := global_id()
+    w := scene[0] as u32
+    h := scene[1] as u32
+    total := w * h
+    when idx < total {
+        num_spheres := scene[2] as u32
+        num_boxes := scene[3] as u32
+        box_start := 18 + num_spheres * 8
+
+        px := idx % w
+        py := idx / w
+        aspect := (w as f32) / (h as f32)
+        jx := scene[16]
+        jy := scene[17]
+        u := (((px as f32) + 0.5 + jx) / (w as f32) * 2.0 - 1.0) * aspect
+        v := 1.0 - ((py as f32) + 0.5 + jy) / (h as f32) * 2.0
+
+        cam_x := scene[4]
+        cam_y := scene[5]
+        cam_z := scene[6]
+        fx0 := scene[7] - cam_x
+        fy0 := scene[8] - cam_y
+        fz0 := scene[9] - cam_z
+        flen := sqrt(fx0 * fx0 + fy0 * fy0 + fz0 * fz0)
+        fx := fx0 / flen
+        fy := fy0 / flen
+        fz := fz0 / flen
+
+        mut rx: f32 = 1.0
+        mut ry: f32 = 0.0
+        mut rz: f32 = 0.0
+        rlen := sqrt(fz * fz + fx * fx)
+        when rlen > 0.0001 {
+            rx = -fz / rlen
+            rz = fx / rlen
+        }
+        ux := ry * fz - rz * fy
+        uy := rz * fx - rx * fz
+        uz := rx * fy - ry * fx
+
+        dx0 := fx * 1.45 + rx * u + ux * v
+        dy0 := fy * 1.45 + ry * u + uy * v
+        dz0 := fz * 1.45 + rz * u + uz * v
+        dlen := sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
+
+        mut rox: f32 = cam_x
+        mut roy: f32 = cam_y
+        mut roz: f32 = cam_z
+        mut rdx: f32 = dx0 / dlen
+        mut rdy: f32 = dy0 / dlen
+        mut rdz: f32 = dz0 / dlen
+
+        lx0 := scene[10]
+        ly0 := scene[11]
+        lz0 := scene[12]
+        llen := sqrt(lx0 * lx0 + ly0 * ly0 + lz0 * lz0)
+        lx := lx0 / llen
+        ly := ly0 / llen
+        lz := lz0 / llen
+
+        floor_on := scene[13]
+        floor_y := scene[14]
+        floor_refl := scene[15]
+
+        mut acc_r: f32 = 0.0
+        mut acc_g: f32 = 0.0
+        mut acc_b: f32 = 0.0
+        mut weight: f32 = 1.0
+        mut bounce: u32 = 0
+
+        while bounce < 2 {
+            mut best_t: f32 = 100000.0
+            mut hit_kind: u32 = 0
+            mut hx: f32 = 0.0
+            mut hy: f32 = 0.0
+            mut hz: f32 = 0.0
+            mut nx: f32 = 0.0
+            mut ny: f32 = 1.0
+            mut nz: f32 = 0.0
+            mut cr: f32 = 0.0
+            mut cg: f32 = 0.0
+            mut cb: f32 = 0.0
+            mut refl: f32 = 0.0
+
+            mut s: u32 = 0
+            while s < num_spheres {
+                sb := 18 + s * 8
+                sx := scene[sb]
+                sy := scene[sb + 1]
+                sz := scene[sb + 2]
+                sr := scene[sb + 3]
+                ocx := rox - sx
+                ocy := roy - sy
+                ocz := roz - sz
+                b_coef := ocx * rdx + ocy * rdy + ocz * rdz
+                c_coef := ocx * ocx + ocy * ocy + ocz * ocz - sr * sr
+                disc := b_coef * b_coef - c_coef
+                when disc > 0.0 {
+                    t := -b_coef - sqrt(disc)
+                    when t > 0.001 && t < best_t {
+                        best_t = t
+                        hit_kind = 1
+                        hx = rox + rdx * t
+                        hy = roy + rdy * t
+                        hz = roz + rdz * t
+                        nx = (hx - sx) / sr
+                        ny = (hy - sy) / sr
+                        nz = (hz - sz) / sr
+                        cr = scene[sb + 4]
+                        cg = scene[sb + 5]
+                        cb = scene[sb + 6]
+                        refl = scene[sb + 7]
+                    }
+                }
+                s += 1
+            }
+
+            mut k: u32 = 0
+            while k < num_boxes {
+                bb := box_start + k * 10
+                bmin_x := scene[bb]
+                bmin_y := scene[bb + 1]
+                bmin_z := scene[bb + 2]
+                bmax_x := scene[bb + 3]
+                bmax_y := scene[bb + 4]
+                bmax_z := scene[bb + 5]
+
+                mut inv_x: f32 = 100000.0
+                when abs(rdx) > 0.00001 {
+                    inv_x = 1.0 / rdx
+                }
+                mut inv_y: f32 = 100000.0
+                when abs(rdy) > 0.00001 {
+                    inv_y = 1.0 / rdy
+                }
+                mut inv_z: f32 = 100000.0
+                when abs(rdz) > 0.00001 {
+                    inv_z = 1.0 / rdz
+                }
+
+                t1x := (bmin_x - rox) * inv_x
+                t2x := (bmax_x - rox) * inv_x
+                t1y := (bmin_y - roy) * inv_y
+                t2y := (bmax_y - roy) * inv_y
+                t1z := (bmin_z - roz) * inv_z
+                t2z := (bmax_z - roz) * inv_z
+
+                t_enter := max(max(min(t1x, t2x), min(t1y, t2y)), min(t1z, t2z))
+                t_exit := min(min(max(t1x, t2x), max(t1y, t2y)), max(t1z, t2z))
+
+                when t_exit >= max(t_enter, 0.001) && t_enter > 0.001 && t_enter < best_t {
+                    best_t = t_enter
+                    hit_kind = 2
+                    hx = rox + rdx * t_enter
+                    hy = roy + rdy * t_enter
+                    hz = roz + rdz * t_enter
+                    cr = scene[bb + 6]
+                    cg = scene[bb + 7]
+                    cb = scene[bb + 8]
+                    refl = scene[bb + 9]
+
+                    nx = 0.0
+                    ny = 0.0
+                    nz = 0.0
+                    when abs(hx - bmin_x) < 0.002 { nx = -1.0 }
+                    else when abs(hx - bmax_x) < 0.002 { nx = 1.0 }
+                    else when abs(hy - bmin_y) < 0.002 { ny = -1.0 }
+                    else when abs(hy - bmax_y) < 0.002 { ny = 1.0 }
+                    else when abs(hz - bmin_z) < 0.002 { nz = -1.0 }
+                    else { nz = 1.0 }
+                }
+                k += 1
+            }
+
+            when floor_on > 0.5 && abs(rdy) > 0.0001 {
+                tf := (floor_y - roy) / rdy
+                when tf > 0.001 && tf < best_t {
+                    best_t = tf
+                    hit_kind = 3
+                    hx = rox + rdx * tf
+                    hy = floor_y
+                    hz = roz + rdz * tf
+                    nx = 0.0
+                    ny = 1.0
+                    nz = 0.0
+                    cx := floor(hx)
+                    cz := floor(hz)
+                    parity := (cx + cz) - 2.0 * floor((cx + cz) * 0.5)
+                    when abs(parity) < 0.5 {
+                        cr = 0.86
+                        cg = 0.88
+                        cb = 0.90
+                    } else {
+                        cr = 0.22
+                        cg = 0.24
+                        cb = 0.28
+                    }
+                    refl = floor_refl
+                }
+            }
+
+            when hit_kind == 0 {
+                sky_t := clamp(rdy * 0.5 + 0.5, 0.0, 1.0)
+                sr := 0.55 - 0.38 * sky_t
+                sg := 0.72 - 0.35 * sky_t
+                sb := 0.96 - 0.14 * sky_t
+                acc_r += weight * sr
+                acc_g += weight * sg
+                acc_b += weight * sb
+                bounce = 2
+            } else {
+                sox := hx + nx * 0.002
+                soy := hy + ny * 0.002
+                soz := hz + nz * 0.002
+                mut shadow: f32 = 1.0
+
+                mut ss: u32 = 0
+                while ss < num_spheres {
+                    sb := 18 + ss * 8
+                    sx := scene[sb]
+                    sy := scene[sb + 1]
+                    sz := scene[sb + 2]
+                    sr := scene[sb + 3]
+                    ocx := sox - sx
+                    ocy := soy - sy
+                    ocz := soz - sz
+                    b_coef := ocx * lx + ocy * ly + ocz * lz
+                    c_coef := ocx * ocx + ocy * ocy + ocz * ocz - sr * sr
+                    disc := b_coef * b_coef - c_coef
+                    when disc > 0.0 {
+                        st := -b_coef - sqrt(disc)
+                        when st > 0.001 {
+                            shadow = 0.25
+                        }
+                    }
+                    ss += 1
+                }
+
+                when shadow > 0.5 {
+                    mut sk: u32 = 0
+                    while sk < num_boxes {
+                        bb := box_start + sk * 10
+                        bmin_x := scene[bb]
+                        bmin_y := scene[bb + 1]
+                        bmin_z := scene[bb + 2]
+                        bmax_x := scene[bb + 3]
+                        bmax_y := scene[bb + 4]
+                        bmax_z := scene[bb + 5]
+
+                        mut inv_x: f32 = 100000.0
+                        when abs(lx) > 0.00001 { inv_x = 1.0 / lx }
+                        mut inv_y: f32 = 100000.0
+                        when abs(ly) > 0.00001 { inv_y = 1.0 / ly }
+                        mut inv_z: f32 = 100000.0
+                        when abs(lz) > 0.00001 { inv_z = 1.0 / lz }
+
+                        t1x := (bmin_x - sox) * inv_x
+                        t2x := (bmax_x - sox) * inv_x
+                        t1y := (bmin_y - soy) * inv_y
+                        t2y := (bmax_y - soy) * inv_y
+                        t1z := (bmin_z - soz) * inv_z
+                        t2z := (bmax_z - soz) * inv_z
+
+                        t_enter := max(max(min(t1x, t2x), min(t1y, t2y)), min(t1z, t2z))
+                        t_exit := min(min(max(t1x, t2x), max(t1y, t2y)), max(t1z, t2z))
+                        when t_exit >= max(t_enter, 0.001) && t_enter > 0.001 {
+                            shadow = 0.25
+                        }
+                        sk += 1
+                    }
+                }
+
+                ndotl := max(nx * lx + ny * ly + nz * lz, 0.0)
+                lit := 0.20 + 0.80 * ndotl * shadow
+                local_w := weight * (1.0 - refl)
+                acc_r += local_w * cr * lit
+                acc_g += local_w * cg * lit
+                acc_b += local_w * cb * lit
+
+                weight = weight * refl
+                when weight < 0.02 {
+                    bounce = 2
+                } else {
+                    d_dot_n := rdx * nx + rdy * ny + rdz * nz
+                    rdx = rdx - 2.0 * d_dot_n * nx
+                    rdy = rdy - 2.0 * d_dot_n * ny
+                    rdz = rdz - 2.0 * d_dot_n * nz
+                    rox = sox
+                    roy = soy
+                    roz = soz
+                    bounce += 1
+                }
+            }
+        }
+
+        ir := (clamp(acc_r, 0.0, 1.0) * 255.0) as u32
+        ig := (clamp(acc_g, 0.0, 1.0) * 255.0) as u32
+        ib := (clamp(acc_b, 0.0, 1.0) * 255.0) as u32
+        out[idx] = 4278190080 + ir * 65536 + ig * 256 + ib
+    }
+}
+")
+}
+
+pub struct RtRenderer {
+    pub gpu: vk::Gpu,
+    pub pipeline: vk::Compute,
+    pub scene_buf: vk::Buffer,
+    pub out_buf: vk::Buffer,
+    pub scene_bytes: u64,
+    pub out_bytes: u64,
+    pub scene_host: u64,
+    pub out_host: u64,
+    pub width: u32,
+    pub height: u32,
+    pub error: String,
+}
+
+const MAX_SCENE_FLOATS: u64 = 4096
+
+fun empty_compute() -> vk::Compute {
+    return vk::Compute {
+        table: 0 as *u8,
+        state: 0 as *u8,
+        device: 0,
+        queue: 0,
+        bindings: 0,
+        shader: 0,
+        set_layout: 0,
+        pipeline_layout: 0,
+        pipeline: 0,
+        pool: 0,
+        set: 0,
+        command_pool: 0,
+        command: 0,
+        fence: 0,
+        error: String(""),
+    }
+}
+
+fun empty_buffer() -> vk::Buffer {
+    return vk::Buffer {
+        table: 0 as *u8,
+        device: 0,
+        state: 0 as *u8,
+        handle: 0,
+        memory: 0,
+        dedicated: false,
+        pool_offset: 0,
+        pool_size: 0,
+        size: 0,
+        data: 0 as *u8,
+        error: String(""),
+    }
+}
+
+extend RtRenderer {
+    pub fun new(width: u32, height: u32) -> RtRenderer {
+        gpu := vk::open()
+        when !gpu.ok() {
+            err := gpu.error.clone()
+            return RtRenderer {
+                gpu: gpu,
+                pipeline: empty_compute(),
+                scene_buf: empty_buffer(),
+                out_buf: empty_buffer(),
+                scene_bytes: 0,
+                out_bytes: 0,
+                scene_host: 0,
+                out_host: 0,
+                width: width,
+                height: height,
+                error: err,
+            }
+        }
+
+        compiled := compiler::compile(raytrace_kernel_source())
+        when !compiled.error.is_empty() {
+            return RtRenderer {
+                gpu: gpu,
+                pipeline: empty_compute(),
+                scene_buf: empty_buffer(),
+                out_buf: empty_buffer(),
+                scene_bytes: 0,
+                out_bytes: 0,
+                scene_host: 0,
+                out_host: 0,
+                width: width,
+                height: height,
+                error: compiled.error.clone(),
+            }
+        }
+
+        pipeline := gpu.compute_words(compiled.words, compiled.bindings)
+        when !pipeline.ok() {
+            err := pipeline.error.clone()
+            return RtRenderer {
+                gpu: gpu,
+                pipeline: pipeline,
+                scene_buf: empty_buffer(),
+                out_buf: empty_buffer(),
+                scene_bytes: 0,
+                out_bytes: 0,
+                scene_host: 0,
+                out_host: 0,
+                width: width,
+                height: height,
+                error: err,
+            }
+        }
+
+        scene_bytes := MAX_SCENE_FLOATS * (4 as u64)
+        out_bytes := (width as u64) * (height as u64) * (4 as u64)
+        scene_buf := gpu.buffer(scene_bytes)
+        when !scene_buf.ok() {
+            err := scene_buf.error.clone()
+            return RtRenderer {
+                gpu: gpu,
+                pipeline: pipeline,
+                scene_buf: scene_buf,
+                out_buf: empty_buffer(),
+                scene_bytes: scene_bytes,
+                out_bytes: out_bytes,
+                scene_host: 0,
+                out_host: 0,
+                width: width,
+                height: height,
+                error: err,
+            }
+        }
+        out_buf := gpu.buffer(out_bytes)
+        when !out_buf.ok() {
+            err := out_buf.error.clone()
+            return RtRenderer {
+                gpu: gpu,
+                pipeline: pipeline,
+                scene_buf: scene_buf,
+                out_buf: out_buf,
+                scene_bytes: scene_bytes,
+                out_bytes: out_bytes,
+                scene_host: 0,
+                out_host: 0,
+                width: width,
+                height: height,
+                error: err,
+            }
+        }
+
+        scene_host := memory::alloc(scene_bytes)
+        out_host := memory::alloc(out_bytes)
+
+        return RtRenderer {
+            gpu: gpu,
+            pipeline: pipeline,
+            scene_buf: scene_buf,
+            out_buf: out_buf,
+            scene_bytes: scene_bytes,
+            out_bytes: out_bytes,
+            scene_host: scene_host,
+            out_host: out_host,
+            width: width,
+            height: height,
+            error: String(""),
+        }
+    }
+
+    pub fun ok(self) -> bool {
+        return self.error.is_empty()
+    }
+
+    pub fun device_name(self) -> String {
+        return self.gpu.device_name()
+    }
+
+    pub fun render(mut self, scene: RtScene) -> String {
+        when !self.ok() {
+            return self.error.clone()
+        }
+        total_floats := (18 as u64) + (scene.spheres.len() as u64) * (8 as u64) + (scene.boxes.len() as u64) * (10 as u64)
+        when total_floats > MAX_SCENE_FLOATS {
+            return String("scene exceeds maximum buffer capacity")
+        }
+
+        put_f32(self.scene_host, 0 as u64, self.width as f32)
+        put_f32(self.scene_host, 1 as u64, self.height as f32)
+        put_f32(self.scene_host, 2 as u64, scene.spheres.len() as f32)
+        put_f32(self.scene_host, 3 as u64, scene.boxes.len() as f32)
+        put_f32(self.scene_host, 4 as u64, scene.cam_x)
+        put_f32(self.scene_host, 5 as u64, scene.cam_y)
+        put_f32(self.scene_host, 6 as u64, scene.cam_z)
+        put_f32(self.scene_host, 7 as u64, scene.look_x)
+        put_f32(self.scene_host, 8 as u64, scene.look_y)
+        put_f32(self.scene_host, 9 as u64, scene.look_z)
+        put_f32(self.scene_host, 10 as u64, scene.light_x)
+        put_f32(self.scene_host, 11 as u64, scene.light_y)
+        put_f32(self.scene_host, 12 as u64, scene.light_z)
+        floor_flag := when scene.floor_enabled { 1.0 as f32 } else { 0.0 as f32 }
+        put_f32(self.scene_host, 13 as u64, floor_flag)
+        put_f32(self.scene_host, 14 as u64, scene.floor_y)
+        put_f32(self.scene_host, 15 as u64, scene.floor_reflectivity)
+        put_f32(self.scene_host, 16 as u64, scene.jitter_x)
+        put_f32(self.scene_host, 17 as u64, scene.jitter_y)
+
+        mut offset: u64 = 18
+        mut si: u64 = 0
+        while si < scene.spheres.len() {
+            sp := scene.spheres[si]
+            put_f32(self.scene_host, offset, sp.x)
+            put_f32(self.scene_host, offset + (1 as u64), sp.y)
+            put_f32(self.scene_host, offset + (2 as u64), sp.z)
+            put_f32(self.scene_host, offset + (3 as u64), sp.radius)
+            put_f32(self.scene_host, offset + (4 as u64), sp.r)
+            put_f32(self.scene_host, offset + (5 as u64), sp.g)
+            put_f32(self.scene_host, offset + (6 as u64), sp.b)
+            put_f32(self.scene_host, offset + (7 as u64), sp.reflectivity)
+            offset += (8 as u64)
+            si += (1 as u64)
+        }
+
+        mut bi: u64 = 0
+        while bi < scene.boxes.len() {
+            bx := scene.boxes[bi]
+            put_f32(self.scene_host, offset, bx.min_x)
+            put_f32(self.scene_host, offset + (1 as u64), bx.min_y)
+            put_f32(self.scene_host, offset + (2 as u64), bx.min_z)
+            put_f32(self.scene_host, offset + (3 as u64), bx.max_x)
+            put_f32(self.scene_host, offset + (4 as u64), bx.max_y)
+            put_f32(self.scene_host, offset + (5 as u64), bx.max_z)
+            put_f32(self.scene_host, offset + (6 as u64), bx.r)
+            put_f32(self.scene_host, offset + (7 as u64), bx.g)
+            put_f32(self.scene_host, offset + (8 as u64), bx.b)
+            put_f32(self.scene_host, offset + (9 as u64), bx.reflectivity)
+            offset += (10 as u64)
+            bi += (1 as u64)
+        }
+
+        upload_err := self.gpu.upload(self.scene_buf.handle, self.scene_bytes, self.scene_host)
+        when !upload_err.is_empty() {
+            return upload_err
+        }
+
+        mut handles := Vec<u64>()
+        handles.push(self.scene_buf.handle)
+        handles.push(self.out_buf.handle)
+        mut sizes := Vec<u64>()
+        sizes.push(self.scene_bytes)
+        sizes.push(self.out_bytes)
+        pixels := (self.width as u64) * (self.height as u64)
+        groups := (pixels + (63 as u64)) / (64 as u64)
+
+        run_err := self.pipeline.run_all(handles, sizes, groups)
+        when !run_err.is_empty() {
+            return run_err
+        }
+
+        return self.gpu.download(self.out_buf.handle, self.out_bytes, self.out_host)
+    }
+
+    pub fun pixel(self, x: u32, y: u32) -> u32 {
+        when x >= self.width || y >= self.height {
+            return 0 as u32
+        }
+        idx := (y as u64) * (self.width as u64) + (x as u64)
+        return memory::get32(self.out_host, idx * (4 as u64))
+    }
+
+    pub fun pixels_ptr(self) -> u64 {
+        return self.out_host
+    }
+
+    pub fun write_ppm(self, path: String) -> bool {
+        mut out := String("P3\n")
+        out.append(String(self.width))
+        out.append(" ")
+        out.append(String(self.height))
+        out.append("\n255\n")
+        mut y: u32 = 0
+        while y < self.height {
+            mut x: u32 = 0
+            while x < self.width {
+                px := self.pixel(x, y)
+                r := (px >> (16 as u32)) & (255 as u32)
+                g := (px >> (8 as u32)) & (255 as u32)
+                b := px & (255 as u32)
+                out.append(String(r))
+                out.append(" ")
+                out.append(String(g))
+                out.append(" ")
+                out.append(String(b))
+                out.append("\n")
+                x += (1 as u32)
+            }
+            y += (1 as u32)
+        }
+        return fs::write(path, out)
+    }
+
+    pub fun release(mut self) {
+        when self.scene_host != (0 as u64) {
+            memory::release(self.scene_host)
+            self.scene_host = 0 as u64
+        }
+        when self.out_host != (0 as u64) {
+            memory::release(self.out_host)
+            self.out_host = 0 as u64
+        }
+    }
+}
+
+#[test]
+fun test_rt_kernel_compiles_with_glsl_math() {
+    compiled := compiler::compile(raytrace_kernel_source())
+    assert(compiled.error.is_empty())
+    assert(compiled.bindings == (2 as u32))
+    assert(compiled.words.len() > (0 as u64))
+}
+
+#[test]
+fun test_rt_scene_and_gpu_render() {
+    mut scene := RtScene::new(64 as u32, 64 as u32)
+    scene.add_sphere(0.0, 0.8, 0.0, 0.8, 0.9, 0.2, 0.2, 0.3)
+    scene.add_box(-1.5, 0.0, -0.5, -0.9, 0.6, 0.5, 0.2, 0.8, 0.3, 0.1)
+    assert(scene.spheres.len() == (1 as u64))
+    assert(scene.boxes.len() == (1 as u64))
+
+    mut renderer := RtRenderer::new(64 as u32, 64 as u32)
+    when renderer.ok() {
+        err := renderer.render(scene)
+        assert(err.is_empty())
+        sky := renderer.pixel(2 as u32, 2 as u32)
+        center := renderer.pixel(32 as u32, 32 as u32)
+        floor := renderer.pixel(32 as u32, 60 as u32)
+        assert(sky != (0 as u32))
+        assert(center != (0 as u32))
+        assert(sky != center)
+        assert(sky != floor)
+    }
+    renderer.release()
+}

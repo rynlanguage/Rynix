@@ -1,0 +1,73 @@
+// Raw memory helpers for building C structures (Vulkan create-info blocks, out parameters, the
+// dispatch table). Addresses are plain u64 values; every access is unchecked, so the caller owns
+// the bounds. Blocks from `alloc` are zeroed and must be released with `free` by their owner.
+
+use std::mem
+
+extern "C" fun calloc(count: u64, size: u64) -> *u8;
+extern "C" fun free(block: *u8);
+
+// A zeroed block of `size` bytes, or 0 when the system has no memory.
+pub fun alloc(size: u64) -> u64 {
+    return calloc(1 as u64, size) as u64
+}
+
+pub fun release(block: u64) {
+    free(block as *u8)
+}
+
+pub fun zero(block: u64, size: u64) {
+    mem::set(block as *u8, 0 as u8, size)
+}
+
+pub fun put8(base: u64, offset: u64, value: u8) {
+    p := (base + offset) as *u8
+    *p = value
+}
+
+pub fun put32(base: u64, offset: u64, value: u32) {
+    p := (base + offset) as *u32
+    *p = value
+}
+
+pub fun put64(base: u64, offset: u64, value: u64) {
+    p := (base + offset) as *u64
+    *p = value
+}
+
+pub fun get8(base: u64, offset: u64) -> u8 {
+    p := (base + offset) as *u8
+    return *p
+}
+
+pub fun get32(base: u64, offset: u64) -> u32 {
+    p := (base + offset) as *u32
+    return *p
+}
+
+pub fun get64(base: u64, offset: u64) -> u64 {
+    p := (base + offset) as *u64
+    return *p
+}
+
+// Copies count bytes from source to destination (the ranges must not overlap).
+pub fun copy_bytes(destination: u64, source: u64, count: u64) {
+    mem::copy(destination as *u8, source as *u8, count)
+}
+
+#[test]
+fun test_memory_alloc_put_get_copy() {
+    blk := alloc(32 as u64)
+    assert(blk != (0 as u64))
+    put8(blk, 0 as u64, 42 as u8)
+    put32(blk, 4 as u64, 305419896 as u32)
+    put64(blk, 8 as u64, 123456789012345 as u64)
+    assert(get8(blk, 0 as u64) == (42 as u8))
+    assert(get32(blk, 4 as u64) == (305419896 as u32))
+    assert(get64(blk, 8 as u64) == (123456789012345 as u64))
+    copy_bytes(blk + (16 as u64), blk, 16 as u64)
+    assert(get32(blk, 20 as u64) == (305419896 as u32))
+    zero(blk, 32 as u64)
+    assert(get64(blk, 8 as u64) == (0 as u64))
+    release(blk)
+}

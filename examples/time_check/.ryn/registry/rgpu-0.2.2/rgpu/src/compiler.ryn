@@ -1,0 +1,1851 @@
+// Compiler from a kernel subset of Ryn to SPIR-V. A source file holds one kernel:
+//
+//     kernel saxpy(x: f32[], y: f32[], out: f32[]) {
+//         i := global_id()
+//         when i < len(out) {
+//             out[i] = 2.5 * x[i] + y[i]
+//         }
+//     }
+//
+// Parameters of type `T[]` are storage buffers, bound at 0, 1, ... in the order written. Statements:
+//   name := expr             an immutable value, typed by its expression
+//   name: T = expr          an immutable value of type T (`u32` or `f32`)
+//   mut name: T = expr      a mutable local (a function variable), assigned with `name = expr` or `+=`, `-=`
+//   buf[i] = expr            a store into a buffer or a shared array
+//   shared name: T[N]       an array of N values in workgroup memory (T = u32)
+//   when cond { } else { }  and `else when`; while cond { }
+//   barrier()               a workgroup barrier
+// Expressions: + - * / % (u32 and f32, operands of one type), comparisons, && || !, unary -, `e as T`
+// (u32 <-> f32), numbers (`3` is u32, `2.5` is f32), and the builtins global_id(), local_id(), group_id()
+// (x components, u32) and len(buffer) (u32). Every kernel runs with 64 invocations per workgroup.
+//
+// The compiler is three passes over one struct: `lex` (text -> tokens), the parser (tokens -> nodes in a
+// flat array, linked by `next`), and `gen_kernel` (nodes -> SPIR-V through spirv::Module). Errors name
+// the line; the result carries the error text instead of words.
+
+use rgpu::spirv
+use rgpu::memory
+
+const TK_EOF: u32 = 0
+const TK_IDENT: u32 = 1
+const TK_INT: u32 = 2
+const TK_FLOAT: u32 = 3
+const TK_SYM: u32 = 4
+const TK_KEYWORD: u32 = 5
+
+const KW_KERNEL: u32 = 1
+const KW_SHARED: u32 = 2
+const KW_MUT: u32 = 3
+const KW_WHEN: u32 = 4
+const KW_ELSE: u32 = 5
+const KW_WHILE: u32 = 6
+const KW_AS: u32 = 7
+
+const SY_LPAREN: u32 = 1
+const SY_RPAREN: u32 = 2
+const SY_LBRACE: u32 = 3
+const SY_RBRACE: u32 = 4
+const SY_LBRACKET: u32 = 5
+const SY_RBRACKET: u32 = 6
+const SY_COMMA: u32 = 7
+const SY_COLON: u32 = 8
+const SY_DECLARE: u32 = 9
+const SY_ASSIGN: u32 = 10
+const SY_PLUS: u32 = 11
+const SY_MINUS: u32 = 12
+const SY_STAR: u32 = 13
+const SY_SLASH: u32 = 14
+const SY_PERCENT: u32 = 15
+const SY_LT: u32 = 16
+const SY_LE: u32 = 17
+const SY_GT: u32 = 18
+const SY_GE: u32 = 19
+const SY_EQ: u32 = 20
+const SY_NE: u32 = 21
+const SY_AND: u32 = 22
+const SY_OR: u32 = 23
+const SY_NOT: u32 = 24
+const SY_PLUS_ASSIGN: u32 = 25
+const SY_MINUS_ASSIGN: u32 = 26
+
+const NK_LIT_U32: u32 = 1
+const NK_LIT_F32: u32 = 2
+const NK_NAME: u32 = 3
+const NK_BINARY: u32 = 4
+const NK_UNARY: u32 = 5
+const NK_CAST: u32 = 6
+const NK_INDEX: u32 = 7
+const NK_CALL: u32 = 8
+const NK_DECL: u32 = 20
+const NK_STORE: u32 = 21
+const NK_ASSIGN: u32 = 22
+const NK_IF: u32 = 23
+const NK_WHILE: u32 = 24
+const NK_SHARED: u32 = 25
+const NK_CALL_STMT: u32 = 26
+const NK_PARAM: u32 = 30
+const NK_KERNEL: u32 = 31
+
+const BIN_OR: u32 = 1
+const BIN_AND: u32 = 2
+const BIN_EQ: u32 = 3
+const BIN_NE: u32 = 4
+const BIN_LT: u32 = 5
+const BIN_LE: u32 = 6
+const BIN_GT: u32 = 7
+const BIN_GE: u32 = 8
+const BIN_ADD: u32 = 9
+const BIN_SUB: u32 = 10
+const BIN_MUL: u32 = 11
+const BIN_DIV: u32 = 12
+const BIN_REM: u32 = 13
+
+const UNA_NOT: u32 = 1
+const UNA_NEG: u32 = 2
+
+const TY_U32: u32 = 0
+const TY_F32: u32 = 1
+const TY_BOOL: u32 = 2
+const TY_INFER: u32 = 255
+
+const NAME_VALUE: u32 = 1
+const NAME_MUT: u32 = 2
+const NAME_BUFFER: u32 = 3
+const NAME_SHARED: u32 = 4
+
+pub struct Token {
+    pub kind: u32,
+    pub code: u32,
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub value: u64,
+}
+
+// One node of the syntax tree. Node 0 is a placeholder; links are indices into `nodes` (0 = none).
+// `next` links statements of a block and parameters of a kernel; `a`, `b`, `c` are children.
+pub struct Node {
+    pub kind: u32,
+    pub value: u64,
+    pub token: u64,
+    pub next: u64,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+}
+
+// The value of an expression: its SPIR-V id and its type code.
+pub struct Val {
+    pub id: u32,
+    pub ty: u32,
+}
+
+pub struct Compiled {
+    pub words: Vec<u32>,
+    pub bindings: u32,
+    pub error: String,
+}
+
+pub struct Compiler {
+    pub source: String,
+    pub tokens: Vec<Token>,
+    pub pos: u64,
+    pub nodes: Vec<Node>,
+    pub failed: bool,
+    pub message: String,
+    pub m: spirv::Module,
+    pub names: Vec<String>,
+    pub kinds: Vec<u32>,
+    pub ids: Vec<u32>,
+    pub types: Vec<u32>,
+    pub var_of: Vec<u64>,
+    pub ifaces: Vec<u32>,
+    pub gid_var: u32,
+    pub lid_var: u32,
+    pub wid_var: u32,
+    pub bindings: u32,
+}
+
+// The bit pattern of the f32 that `text` (a decimal float literal) denotes.
+fun float_bits(text: String) -> u64 {
+    value := text.to_f32()
+    slot := memory::alloc(8)
+    p := slot as *f32
+    *p = value
+    bits := memory::get32(slot, 0)
+    memory::release(slot)
+    return bits as u64
+}
+
+fun is_letter(c: u8) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fun is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fun keyword_code(text: String) -> u32 {
+    when text == String("kernel") {
+        return KW_KERNEL
+    }
+    when text == String("shared") {
+        return KW_SHARED
+    }
+    when text == String("mut") {
+        return KW_MUT
+    }
+    when text == String("when") {
+        return KW_WHEN
+    }
+    when text == String("else") {
+        return KW_ELSE
+    }
+    when text == String("while") {
+        return KW_WHILE
+    }
+    when text == String("as") {
+        return KW_AS
+    }
+    return 0
+}
+
+fun node_of(kind: u32, token: u64) -> Node {
+    return Node { kind: kind, value: 0, token: token, next: 0, a: 0, b: 0, c: 0 }
+}
+
+extend Compiler {
+    pub fun new(source: String) -> Compiler {
+        mut c := Compiler {
+            source: source,
+            tokens: Vec<Token>(),
+            pos: 0,
+            nodes: Vec<Node>(),
+            failed: false,
+            message: String(""),
+            m: spirv::Module::new(),
+            names: Vec<String>(),
+            kinds: Vec<u32>(),
+            ids: Vec<u32>(),
+            types: Vec<u32>(),
+            var_of: Vec<u64>(),
+            ifaces: Vec<u32>(),
+            gid_var: 0,
+            lid_var: 0,
+            wid_var: 0,
+            bindings: 0,
+        }
+        c.nodes.push(node_of(0, 0))
+        return c
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Errors
+
+    fun fail_at(mut self, line: u64, text: str) {
+        when self.failed {
+            return
+        }
+        self.failed = true
+        mut message := String("line ")
+        message.append(String(line))
+        message.append(": ")
+        message.append(text)
+        self.message = message
+    }
+
+    fun fail_here(mut self, text: str) {
+        self.fail_at(self.tokens[self.pos].line, text)
+    }
+
+    fun fail_node(mut self, node: u64, text: str) {
+        self.fail_at(self.tokens[self.nodes[node].token].line, text)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Lexer
+
+    fun push_token(mut self, kind: u32, code: u32, start: u64, end: u64, line: u64, value: u64) {
+        self.tokens.push(Token { kind: kind, code: code, start: start, end: end, line: line, value: value })
+    }
+
+    fun text_of(self, start: u64, end: u64) -> String {
+        return self.source.slice(start, end)
+    }
+
+    pub fun lex(mut self) {
+        n := self.source.len()
+        mut i: u64 = 0
+        mut line: u64 = 1
+        while i < n && !self.failed {
+            c := self.source.byte_at(i)
+            mut following: u8 = 0
+            when i + 1 < n {
+                following = self.source.byte_at(i + 1)
+            }
+            when c == 10 || c == 32 || c == 9 || c == 13 {
+                when c == 10 {
+                    line += 1
+                }
+                i += 1
+            } else when c == 47 && following == 47 {
+                while i < n && self.source.byte_at(i) != 10 {
+                    i += 1
+                }
+            } else when is_letter(c) {
+                start := i
+                while i < n && (is_letter(self.source.byte_at(i)) || is_digit(self.source.byte_at(i))) {
+                    i += 1
+                }
+                word := self.text_of(start, i)
+                keyword := keyword_code(word)
+                when keyword != 0 {
+                    self.push_token(TK_KEYWORD, keyword, start, i, line, 0)
+                } else {
+                    self.push_token(TK_IDENT, 0, start, i, line, 0)
+                }
+            } else when is_digit(c) {
+                start := i
+                mut value: u64 = 0
+                while i < n && is_digit(self.source.byte_at(i)) {
+                    value = value * 10 + (self.source.byte_at(i) - 48) as u64
+                    when value > 4294967295 {
+                        self.fail_at(line, "integer literal does not fit in u32")
+                        return
+                    }
+                    i += 1
+                }
+                when i + 1 < n && self.source.byte_at(i) == 46 && is_digit(self.source.byte_at(i + 1)) {
+                    i += 1
+                    while i < n && is_digit(self.source.byte_at(i)) {
+                        i += 1
+                    }
+                    bits := float_bits(self.text_of(start, i))
+                    self.push_token(TK_FLOAT, 0, start, i, line, bits)
+                } else {
+                    self.push_token(TK_INT, 0, start, i, line, value)
+                }
+            } else {
+                mut code: u32 = 0
+                mut width: u64 = 1
+                when c == 58 && following == 61 {
+                    code = SY_DECLARE
+                    width = 2
+                } else when c == 61 && following == 61 {
+                    code = SY_EQ
+                    width = 2
+                } else when c == 61 {
+                    code = SY_ASSIGN
+                } else when c == 33 && following == 61 {
+                    code = SY_NE
+                    width = 2
+                } else when c == 33 {
+                    code = SY_NOT
+                } else when c == 60 && following == 61 {
+                    code = SY_LE
+                    width = 2
+                } else when c == 60 {
+                    code = SY_LT
+                } else when c == 62 && following == 61 {
+                    code = SY_GE
+                    width = 2
+                } else when c == 62 {
+                    code = SY_GT
+                } else when c == 38 && following == 38 {
+                    code = SY_AND
+                    width = 2
+                } else when c == 124 && following == 124 {
+                    code = SY_OR
+                    width = 2
+                } else when c == 43 && following == 61 {
+                    code = SY_PLUS_ASSIGN
+                    width = 2
+                } else when c == 43 {
+                    code = SY_PLUS
+                } else when c == 45 && following == 61 {
+                    code = SY_MINUS_ASSIGN
+                    width = 2
+                } else when c == 45 {
+                    code = SY_MINUS
+                } else when c == 40 {
+                    code = SY_LPAREN
+                } else when c == 41 {
+                    code = SY_RPAREN
+                } else when c == 123 {
+                    code = SY_LBRACE
+                } else when c == 125 {
+                    code = SY_RBRACE
+                } else when c == 91 {
+                    code = SY_LBRACKET
+                } else when c == 93 {
+                    code = SY_RBRACKET
+                } else when c == 44 {
+                    code = SY_COMMA
+                } else when c == 58 {
+                    code = SY_COLON
+                } else when c == 42 {
+                    code = SY_STAR
+                } else when c == 47 {
+                    code = SY_SLASH
+                } else when c == 37 {
+                    code = SY_PERCENT
+                }
+                when code == 0 {
+                    self.fail_at(line, "unexpected character")
+                    return
+                }
+                self.push_token(TK_SYM, code, i, i + width, line, 0)
+                i += width
+            }
+        }
+        self.push_token(TK_EOF, 0, n, n, line, 0)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Parser: token access
+
+    fun is_sym(self, code: u32) -> bool {
+        return self.tokens[self.pos].kind == TK_SYM && self.tokens[self.pos].code == code
+    }
+
+    fun is_kw(self, code: u32) -> bool {
+        return self.tokens[self.pos].kind == TK_KEYWORD && self.tokens[self.pos].code == code
+    }
+
+    fun is_ident(self) -> bool {
+        return self.tokens[self.pos].kind == TK_IDENT
+    }
+
+    fun is_eof(self) -> bool {
+        return self.tokens[self.pos].kind == TK_EOF
+    }
+
+    // Whether the token after the current one is the symbol `code`.
+    fun next_is(self, code: u32) -> bool {
+        when self.pos + 1 >= self.tokens.len() {
+            return false
+        }
+        return self.tokens[self.pos + 1].kind == TK_SYM && self.tokens[self.pos + 1].code == code
+    }
+
+    fun advance(mut self) {
+        when !self.is_eof() {
+            self.pos += 1
+        }
+    }
+
+    // Consumes the symbol `code`, or fails with the message `what` (a full message such as "expected ')'").
+    fun expect_sym(mut self, code: u32, what: str) -> bool {
+        when self.is_sym(code) {
+            self.advance()
+            return true
+        }
+        self.fail_here(what)
+        return false
+    }
+
+    fun tok_text(self, token: u64) -> String {
+        return self.text_of(self.tokens[token].start, self.tokens[token].end)
+    }
+
+    fun push_node(mut self, node: Node) -> u64 {
+        self.nodes.push(node)
+        return self.nodes.len() - 1
+    }
+
+    // Sets the `next` link of node `prev` to `next`.
+    fun link(mut self, prev: u64, next: u64) {
+        mut updated := self.nodes[prev]
+        updated.next = next
+        self.nodes.set(prev, updated)
+    }
+
+    // A scalar type name, `u32` or `f32`, consumed. Returns its type code (TY_INFER after an error).
+    fun scalar_type(mut self) -> u32 {
+        when self.is_ident() {
+            name := self.tok_text(self.pos)
+            when name == String("u32") {
+                self.advance()
+                return TY_U32
+            }
+            when name == String("f32") {
+                self.advance()
+                return TY_F32
+            }
+        }
+        self.fail_here("expected the type u32 or f32")
+        return TY_INFER
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Parser: declarations and statements
+
+    // `kernel name(params) { body }`. Returns the kernel node, or 0 after an error.
+    pub fun parse_kernel(mut self) -> u64 {
+        when !self.is_kw(KW_KERNEL) {
+            self.fail_here("expected 'kernel' at the start of the file")
+            return 0
+        }
+        self.advance()
+        name_token := self.pos
+        when !self.is_ident() {
+            self.fail_here("expected the kernel name")
+            return 0
+        }
+        self.advance()
+        when !self.expect_sym(SY_LPAREN, "expected '(' after the kernel name") {
+            return 0
+        }
+        mut first_param: u64 = 0
+        mut last_param: u64 = 0
+        while !self.is_sym(SY_RPAREN) && !self.failed {
+            param_token := self.pos
+            when !self.is_ident() {
+                self.fail_here("expected a parameter name")
+                return 0
+            }
+            self.advance()
+            when !self.expect_sym(SY_COLON, "expected ':' after the parameter name") {
+                return 0
+            }
+            elem := self.scalar_type()
+            when self.failed {
+                return 0
+            }
+            when !self.expect_sym(SY_LBRACKET, "expected '[]' after the element type (parameters are buffers)") {
+                return 0
+            }
+            when !self.expect_sym(SY_RBRACKET, "expected ']'") {
+                return 0
+            }
+            mut param := node_of(NK_PARAM, param_token)
+            param.value = elem as u64
+            param_index := self.push_node(param)
+            when first_param == 0 {
+                first_param = param_index
+            } else {
+                self.link(last_param, param_index)
+            }
+            last_param = param_index
+            when self.is_sym(SY_COMMA) {
+                self.advance()
+            }
+        }
+        when !self.expect_sym(SY_RPAREN, "expected ')' after the parameters") {
+            return 0
+        }
+        body := self.parse_block()
+        when self.failed {
+            return 0
+        }
+        when !self.is_eof() {
+            self.fail_here("expected the end of the file after the kernel")
+            return 0
+        }
+        mut kernel := node_of(NK_KERNEL, name_token)
+        kernel.a = first_param
+        kernel.b = body
+        return self.push_node(kernel)
+    }
+
+    // `{ statements }`. Returns the first statement of the block (0 when empty).
+    fun parse_block(mut self) -> u64 {
+        when !self.expect_sym(SY_LBRACE, "expected '{' to open a block") {
+            return 0
+        }
+        mut first: u64 = 0
+        mut last: u64 = 0
+        while !self.is_sym(SY_RBRACE) && !self.failed {
+            when self.is_eof() {
+                self.fail_here("expected '}' before the end of the file")
+                return 0
+            }
+            statement := self.parse_statement()
+            when self.failed {
+                return 0
+            }
+            when first == 0 {
+                first = statement
+            } else {
+                self.link(last, statement)
+            }
+            last = statement
+        }
+        when !self.expect_sym(SY_RBRACE, "expected '}' to close the block") {
+            return 0
+        }
+        return first
+    }
+
+    fun parse_statement(mut self) -> u64 {
+        when self.is_kw(KW_SHARED) {
+            return self.parse_shared()
+        }
+        when self.is_kw(KW_MUT) {
+            return self.parse_mut_declaration()
+        }
+        when self.is_kw(KW_WHEN) {
+            return self.parse_if()
+        }
+        when self.is_kw(KW_WHILE) {
+            return self.parse_while()
+        }
+        when self.is_ident() {
+            when self.next_is(SY_DECLARE) {
+                return self.parse_declaration_inferred()
+            }
+            when self.next_is(SY_COLON) {
+                return self.parse_declaration_annotated()
+            }
+            when self.next_is(SY_ASSIGN) {
+                return self.parse_assignment()
+            }
+            when self.next_is(SY_PLUS_ASSIGN) || self.next_is(SY_MINUS_ASSIGN) {
+                return self.parse_compound_assignment()
+            }
+            when self.next_is(SY_LBRACKET) {
+                return self.parse_store()
+            }
+            when self.next_is(SY_LPAREN) {
+                return self.parse_call_statement()
+            }
+        }
+        self.fail_here("expected a statement")
+        return 0
+    }
+
+    // `name := expr`
+    fun parse_declaration_inferred(mut self) -> u64 {
+        name_token := self.pos
+        self.advance()
+        self.advance()
+        value := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_DECL, name_token)
+        node.value = TY_INFER as u64
+        node.c = 0
+        node.a = value
+        return self.push_node(node)
+    }
+
+    // `name: T = expr` (immutable, typed)
+    fun parse_declaration_annotated(mut self) -> u64 {
+        name_token := self.pos
+        self.advance()
+        self.advance()
+        ty := self.scalar_type()
+        when self.failed {
+            return 0
+        }
+        when !self.expect_sym(SY_ASSIGN, "expected '=' after the type of a declaration") {
+            return 0
+        }
+        value := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_DECL, name_token)
+        node.value = ty as u64
+        node.c = 0
+        node.a = value
+        return self.push_node(node)
+    }
+
+    // `mut name: T = expr` (mutable, typed)
+    fun parse_mut_declaration(mut self) -> u64 {
+        self.advance()
+        name_token := self.pos
+        when !self.is_ident() {
+            self.fail_here("expected a name after 'mut'")
+            return 0
+        }
+        self.advance()
+        when !self.expect_sym(SY_COLON, "a mutable local needs a type: mut name: u32 = ...") {
+            return 0
+        }
+        ty := self.scalar_type()
+        when self.failed {
+            return 0
+        }
+        when !self.expect_sym(SY_ASSIGN, "expected '=' in a mutable declaration") {
+            return 0
+        }
+        value := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_DECL, name_token)
+        node.value = ty as u64
+        node.c = 1
+        node.a = value
+        return self.push_node(node)
+    }
+
+    // `name = expr`
+    fun parse_assignment(mut self) -> u64 {
+        name_token := self.pos
+        self.advance()
+        self.advance()
+        value := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_ASSIGN, name_token)
+        node.a = value
+        return self.push_node(node)
+    }
+
+    // `name += expr` and `name -= expr`, kept as `name = name + expr`
+    fun parse_compound_assignment(mut self) -> u64 {
+        name_token := self.pos
+        op := when self.next_is(SY_PLUS_ASSIGN) { BIN_ADD } else { BIN_SUB }
+        self.advance()
+        self.advance()
+        rhs := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut current := node_of(NK_NAME, name_token)
+        current.value = 0
+        current_index := self.push_node(current)
+        combined := self.binary(op, name_token, current_index, rhs)
+        mut node := node_of(NK_ASSIGN, name_token)
+        node.a = combined
+        return self.push_node(node)
+    }
+
+    // `name[index] = expr`
+    fun parse_store(mut self) -> u64 {
+        name_token := self.pos
+        self.advance()
+        self.advance()
+        index := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        when !self.expect_sym(SY_RBRACKET, "expected ']' after the index") {
+            return 0
+        }
+        when !self.expect_sym(SY_ASSIGN, "expected '=' in an element store") {
+            return 0
+        }
+        value := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_STORE, name_token)
+        node.a = index
+        node.b = value
+        return self.push_node(node)
+    }
+
+    // `name()` as a statement: only barrier() is one.
+    fun parse_call_statement(mut self) -> u64 {
+        name_token := self.pos
+        self.advance()
+        self.advance()
+        when !self.expect_sym(SY_RPAREN, "expected ')' (statement calls take no arguments)") {
+            return 0
+        }
+        mut node := node_of(NK_CALL_STMT, name_token)
+        return self.push_node(node)
+    }
+
+    // `shared name: T[N]`
+    fun parse_shared(mut self) -> u64 {
+        self.advance()
+        name_token := self.pos
+        when !self.is_ident() {
+            self.fail_here("expected a name after 'shared'")
+            return 0
+        }
+        self.advance()
+        when !self.expect_sym(SY_COLON, "expected ':' after the shared array name") {
+            return 0
+        }
+        ty := self.scalar_type()
+        when self.failed {
+            return 0
+        }
+        when !self.expect_sym(SY_LBRACKET, "expected '[N]' after the shared element type") {
+            return 0
+        }
+        when self.tokens[self.pos].kind != TK_INT {
+            self.fail_here("the length of a shared array must be an integer literal")
+            return 0
+        }
+        length := self.tokens[self.pos].value
+        self.advance()
+        when !self.expect_sym(SY_RBRACKET, "expected ']' after the length") {
+            return 0
+        }
+        mut node := node_of(NK_SHARED, name_token)
+        node.value = ty as u64
+        node.a = length
+        return self.push_node(node)
+    }
+
+    // `when cond { } else { }`, `else when`
+    fun parse_if(mut self) -> u64 {
+        if_token := self.pos
+        self.advance()
+        cond := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        then_block := self.parse_block()
+        when self.failed {
+            return 0
+        }
+        mut else_block: u64 = 0
+        when self.is_kw(KW_ELSE) {
+            self.advance()
+            when self.is_kw(KW_WHEN) {
+                else_block = self.parse_if()
+            } else {
+                else_block = self.parse_block()
+            }
+            when self.failed {
+                return 0
+            }
+        }
+        mut node := node_of(NK_IF, if_token)
+        node.a = cond
+        node.b = then_block
+        node.c = else_block
+        return self.push_node(node)
+    }
+
+    // `while cond { }`
+    fun parse_while(mut self) -> u64 {
+        while_token := self.pos
+        self.advance()
+        cond := self.parse_expr()
+        when self.failed {
+            return 0
+        }
+        body := self.parse_block()
+        when self.failed {
+            return 0
+        }
+        mut node := node_of(NK_WHILE, while_token)
+        node.a = cond
+        node.b = body
+        return self.push_node(node)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Parser: expressions, lowest precedence first
+
+    pub fun parse_expr(mut self) -> u64 {
+        return self.parse_or()
+    }
+
+    fun binary(mut self, op: u32, token: u64, left: u64, right: u64) -> u64 {
+        mut node := node_of(NK_BINARY, token)
+        node.value = op as u64
+        node.a = left
+        node.b = right
+        return self.push_node(node)
+    }
+
+    fun parse_or(mut self) -> u64 {
+        mut left := self.parse_and()
+        while self.is_sym(SY_OR) && !self.failed {
+            token := self.pos
+            self.advance()
+            right := self.parse_and()
+            left = self.binary(BIN_OR, token, left, right)
+        }
+        return left
+    }
+
+    fun parse_and(mut self) -> u64 {
+        mut left := self.parse_comparison()
+        while self.is_sym(SY_AND) && !self.failed {
+            token := self.pos
+            self.advance()
+            right := self.parse_comparison()
+            left = self.binary(BIN_AND, token, left, right)
+        }
+        return left
+    }
+
+    fun comparison_op(self) -> u32 {
+        when self.is_sym(SY_EQ) {
+            return BIN_EQ
+        }
+        when self.is_sym(SY_NE) {
+            return BIN_NE
+        }
+        when self.is_sym(SY_LT) {
+            return BIN_LT
+        }
+        when self.is_sym(SY_LE) {
+            return BIN_LE
+        }
+        when self.is_sym(SY_GT) {
+            return BIN_GT
+        }
+        when self.is_sym(SY_GE) {
+            return BIN_GE
+        }
+        return 0
+    }
+
+    // One comparison (they do not chain).
+    fun parse_comparison(mut self) -> u64 {
+        left := self.parse_additive()
+        op := self.comparison_op()
+        when op == 0 || self.failed {
+            return left
+        }
+        token := self.pos
+        self.advance()
+        right := self.parse_additive()
+        return self.binary(op, token, left, right)
+    }
+
+    fun parse_additive(mut self) -> u64 {
+        mut left := self.parse_multiplicative()
+        while (self.is_sym(SY_PLUS) || self.is_sym(SY_MINUS)) && !self.failed {
+            op := when self.is_sym(SY_PLUS) { BIN_ADD } else { BIN_SUB }
+            token := self.pos
+            self.advance()
+            right := self.parse_multiplicative()
+            left = self.binary(op, token, left, right)
+        }
+        return left
+    }
+
+    fun parse_multiplicative(mut self) -> u64 {
+        mut left := self.parse_unary()
+        while (self.is_sym(SY_STAR) || self.is_sym(SY_SLASH) || self.is_sym(SY_PERCENT)) && !self.failed {
+            op := when self.is_sym(SY_STAR) { BIN_MUL } else when self.is_sym(SY_SLASH) { BIN_DIV } else { BIN_REM }
+            token := self.pos
+            self.advance()
+            right := self.parse_unary()
+            left = self.binary(op, token, left, right)
+        }
+        return left
+    }
+
+    fun parse_unary(mut self) -> u64 {
+        when self.is_sym(SY_NOT) || self.is_sym(SY_MINUS) {
+            op := when self.is_sym(SY_NOT) { UNA_NOT } else { UNA_NEG }
+            token := self.pos
+            self.advance()
+            operand := self.parse_unary()
+            mut node := node_of(NK_UNARY, token)
+            node.value = op as u64
+            node.a = operand
+            return self.push_node(node)
+        }
+        return self.parse_postfix()
+    }
+
+    // `expr as T`
+    fun parse_postfix(mut self) -> u64 {
+        mut value := self.parse_primary()
+        while self.is_kw(KW_AS) && !self.failed {
+            token := self.pos
+            self.advance()
+            ty := self.scalar_type()
+            when self.failed {
+                return 0
+            }
+            mut node := node_of(NK_CAST, token)
+            node.value = ty as u64
+            node.a = value
+            value = self.push_node(node)
+        }
+        return value
+    }
+
+    fun parse_primary(mut self) -> u64 {
+        token := self.pos
+        when self.tokens[token].kind == TK_INT {
+            self.advance()
+            mut node := node_of(NK_LIT_U32, token)
+            node.value = self.tokens[token].value
+            return self.push_node(node)
+        }
+        when self.tokens[token].kind == TK_FLOAT {
+            self.advance()
+            mut node := node_of(NK_LIT_F32, token)
+            node.value = self.tokens[token].value
+            return self.push_node(node)
+        }
+        when self.is_ident() {
+            self.advance()
+            when self.is_sym(SY_LPAREN) {
+                self.advance()
+                mut arg_a: u64 = 0
+                mut arg_b: u64 = 0
+                mut arg_c: u64 = 0
+                mut arg_d: u64 = 0
+                when !self.is_sym(SY_RPAREN) {
+                    arg_a = self.parse_expr()
+                    when self.failed {
+                        return 0
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_b = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_c = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
+                    }
+                    when self.is_sym(SY_COMMA) {
+                        self.advance()
+                        arg_d = self.parse_expr()
+                        when self.failed {
+                            return 0
+                        }
+                    }
+                }
+                when !self.expect_sym(SY_RPAREN, "expected ')' after the arguments") {
+                    return 0
+                }
+                mut call := node_of(NK_CALL, token)
+                call.a = arg_a
+                call.b = arg_b
+                call.c = arg_c
+                call.value = arg_d
+                return self.push_node(call)
+            }
+            when self.is_sym(SY_LBRACKET) {
+                self.advance()
+                index := self.parse_expr()
+                when self.failed {
+                    return 0
+                }
+                when !self.expect_sym(SY_RBRACKET, "expected ']' after the index") {
+                    return 0
+                }
+                mut access := node_of(NK_INDEX, token)
+                access.a = index
+                return self.push_node(access)
+            }
+            return self.push_node(node_of(NK_NAME, token))
+        }
+        when self.is_sym(SY_LPAREN) {
+            self.advance()
+            inner := self.parse_expr()
+            when self.failed {
+                return 0
+            }
+            when !self.expect_sym(SY_RPAREN, "expected ')'") {
+                return 0
+            }
+            return inner
+        }
+        self.fail_here("expected an expression")
+        return 0
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Names: parallel vectors of (name, kind, id, type); a block's names are dropped when it ends.
+
+    fun add_name(mut self, name: String, kind: u32, id: u32, ty: u32) {
+        self.names.push(name)
+        self.kinds.push(kind)
+        self.ids.push(id)
+        self.types.push(ty)
+    }
+
+    // The 1-based slot of the newest binding of `name`, or 0.
+    fun lookup(self, name: String) -> u64 {
+        mut i: u64 = self.names.len()
+        while i > 0 {
+            i -= 1
+            when self.names[i] == name {
+                return i + 1
+            }
+        }
+        return 0
+    }
+
+    fun truncate_names(mut self, count: u64) {
+        while self.names.len() > count {
+            self.names.pop()
+            self.kinds.pop()
+            self.ids.pop()
+            self.types.pop()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Code generation: expressions
+
+    fun gen_expr(mut self, node: u64) -> Val {
+        when self.failed {
+            return Val { id: 0, ty: TY_U32 }
+        }
+        n := self.nodes[node]
+        when n.kind == NK_LIT_U32 {
+            id := self.m.const_u32(n.value as u32)
+            return Val { id: id, ty: TY_U32 }
+        }
+        when n.kind == NK_LIT_F32 {
+            id := self.m.const_f32_bits(n.value as u32)
+            return Val { id: id, ty: TY_F32 }
+        }
+        when n.kind == NK_NAME {
+            return self.gen_name(node)
+        }
+        when n.kind == NK_BINARY {
+            left := self.gen_expr(n.a)
+            when self.failed {
+                return Val { id: 0, ty: TY_U32 }
+            }
+            right := self.gen_expr(n.b)
+            when self.failed {
+                return Val { id: 0, ty: TY_U32 }
+            }
+            return self.gen_binary(n.value as u32, node, left, right)
+        }
+        when n.kind == NK_UNARY {
+            operand := self.gen_expr(n.a)
+            when self.failed {
+                return Val { id: 0, ty: TY_U32 }
+            }
+            return self.gen_unary(n.value as u32, node, operand)
+        }
+        when n.kind == NK_CAST {
+            operand := self.gen_expr(n.a)
+            when self.failed {
+                return Val { id: 0, ty: TY_U32 }
+            }
+            return self.gen_cast(n.value as u32, node, operand)
+        }
+        when n.kind == NK_INDEX {
+            return self.gen_index(node)
+        }
+        when n.kind == NK_CALL {
+            return self.gen_call(node)
+        }
+        self.fail_node(node, "expression expected")
+        return Val { id: 0, ty: TY_U32 }
+    }
+
+    fun load_local(mut self, pointer: u32, ty: u32) -> Val {
+        when ty == TY_F32 {
+            id := self.m.load_f32(pointer)
+            return Val { id: id, ty: TY_F32 }
+        }
+        id := self.m.load_u32(pointer)
+        return Val { id: id, ty: TY_U32 }
+    }
+
+    fun store_local(mut self, pointer: u32, value: Val) {
+        when value.ty == TY_F32 {
+            self.m.store_f32(pointer, value.id)
+        } else {
+            self.m.store_u32(pointer, value.id)
+        }
+    }
+
+    fun gen_name(mut self, node: u64) -> Val {
+        name := self.tok_text(self.nodes[node].token)
+        slot := self.lookup(name)
+        when slot == 0 {
+            self.fail_node(node, "unknown name")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        kind := self.kinds[slot - 1]
+        id := self.ids[slot - 1]
+        ty := self.types[slot - 1]
+        when kind == NAME_VALUE {
+            return Val { id: id, ty: ty }
+        }
+        when kind == NAME_MUT {
+            return self.load_local(id, ty)
+        }
+        self.fail_node(node, "a buffer or shared array needs an index, as in name[i]")
+        return Val { id: 0, ty: TY_U32 }
+    }
+
+    fun gen_binary(mut self, op: u32, node: u64, l: Val, r: Val) -> Val {
+        when op == BIN_AND || op == BIN_OR {
+            when l.ty != TY_BOOL || r.ty != TY_BOOL {
+                self.fail_node(node, "&& and || need bool operands")
+                return Val { id: 0, ty: TY_BOOL }
+            }
+            when op == BIN_AND {
+                id := self.m.logical_and(l.id, r.id)
+                return Val { id: id, ty: TY_BOOL }
+            }
+            id := self.m.logical_or(l.id, r.id)
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when l.ty != r.ty || l.ty == TY_BOOL {
+            self.fail_node(node, "both operands must be u32, or both f32 (convert one with `as`)")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        float := l.ty == TY_F32
+        mut id: u32 = 0
+        when op == BIN_EQ {
+            when float {
+                id = self.m.feq(l.id, r.id)
+            } else {
+                id = self.m.eq(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_NE {
+            when float {
+                id = self.m.fne(l.id, r.id)
+            } else {
+                id = self.m.ne(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_LT {
+            when float {
+                id = self.m.flt(l.id, r.id)
+            } else {
+                id = self.m.ult(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_LE {
+            when float {
+                id = self.m.fle(l.id, r.id)
+            } else {
+                id = self.m.ule(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_GT {
+            when float {
+                id = self.m.fgt(l.id, r.id)
+            } else {
+                id = self.m.ugt(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_GE {
+            when float {
+                id = self.m.fge(l.id, r.id)
+            } else {
+                id = self.m.uge(l.id, r.id)
+            }
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when op == BIN_ADD {
+            when float {
+                id = self.m.fadd(l.id, r.id)
+            } else {
+                id = self.m.add(l.id, r.id)
+            }
+            return Val { id: id, ty: l.ty }
+        }
+        when op == BIN_SUB {
+            when float {
+                id = self.m.fsub(l.id, r.id)
+            } else {
+                id = self.m.sub(l.id, r.id)
+            }
+            return Val { id: id, ty: l.ty }
+        }
+        when op == BIN_MUL {
+            when float {
+                id = self.m.fmul(l.id, r.id)
+            } else {
+                id = self.m.mul(l.id, r.id)
+            }
+            return Val { id: id, ty: l.ty }
+        }
+        when op == BIN_DIV {
+            when float {
+                id = self.m.fdiv(l.id, r.id)
+            } else {
+                id = self.m.udiv(l.id, r.id)
+            }
+            return Val { id: id, ty: l.ty }
+        }
+        when float {
+            self.fail_node(node, "% is not defined for f32")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id = self.m.umod(l.id, r.id)
+        return Val { id: id, ty: TY_U32 }
+    }
+
+    fun gen_unary(mut self, op: u32, node: u64, a: Val) -> Val {
+        when op == UNA_NOT {
+            when a.ty != TY_BOOL {
+                self.fail_node(node, "! needs a bool operand")
+                return Val { id: 0, ty: TY_BOOL }
+            }
+            id := self.m.logical_not(a.id)
+            return Val { id: id, ty: TY_BOOL }
+        }
+        when a.ty != TY_F32 {
+            self.fail_node(node, "unary - needs an f32 operand (negate u32 as 0 - x)")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id := self.m.fnegate(a.id)
+        return Val { id: id, ty: TY_F32 }
+    }
+
+    fun gen_cast(mut self, target: u32, node: u64, a: Val) -> Val {
+        when a.ty == target {
+            return a
+        }
+        when a.ty == TY_U32 && target == TY_F32 {
+            id := self.m.to_f32(a.id)
+            return Val { id: id, ty: TY_F32 }
+        }
+        when a.ty == TY_F32 && target == TY_U32 {
+            id := self.m.to_u32(a.id)
+            return Val { id: id, ty: TY_U32 }
+        }
+        self.fail_node(node, "only u32 and f32 can be converted with `as`")
+        return Val { id: 0, ty: TY_U32 }
+    }
+
+    // `buffer[i]` or `shared[i]`
+    fun gen_index(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        slot := self.lookup(self.tok_text(n.token))
+        when slot == 0 {
+            self.fail_node(node, "unknown name")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        kind := self.kinds[slot - 1]
+        array := self.ids[slot - 1]
+        elem := self.types[slot - 1]
+        when kind != NAME_BUFFER && kind != NAME_SHARED {
+            self.fail_node(node, "only buffers and shared arrays can be indexed")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        index := self.gen_expr(n.a)
+        when self.failed {
+            return Val { id: 0, ty: TY_U32 }
+        }
+        when index.ty != TY_U32 {
+            self.fail_node(node, "an index must be u32")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        when kind == NAME_SHARED {
+            when elem == TY_F32 {
+                pointer := self.m.shared_element_f32(array, index.id)
+                id := self.m.load_f32(pointer)
+                return Val { id: id, ty: TY_F32 }
+            }
+            when elem != TY_U32 {
+                self.fail_node(node, "shared arrays hold u32 or f32 values")
+                return Val { id: 0, ty: TY_U32 }
+            }
+            pointer := self.m.shared_element(array, index.id)
+            id := self.m.load_u32(pointer)
+            return Val { id: id, ty: TY_U32 }
+        }
+        when elem == TY_F32 {
+            pointer := self.m.element_f32(array, index.id)
+            id := self.m.load_f32(pointer)
+            return Val { id: id, ty: TY_F32 }
+        }
+        pointer := self.m.element(array, index.id)
+        id := self.m.load_u32(pointer)
+        return Val { id: id, ty: TY_U32 }
+    }
+
+    // The builtins (x components of the invocation ids, u32), and len(buffer).
+    fun gen_call(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        name := self.tok_text(n.token)
+        when name == String("len") {
+            when n.b != 0 {
+                self.fail_node(node, "len takes one buffer name")
+                return Val { id: 0, ty: TY_U32 }
+            }
+            argument := n.a
+            when argument == 0 || self.nodes[argument].kind != NK_NAME {
+                self.fail_node(node, "len takes one buffer name")
+                return Val { id: 0, ty: TY_U32 }
+            }
+            slot := self.lookup(self.tok_text(self.nodes[argument].token))
+            when slot == 0 || self.kinds[slot - 1] != NAME_BUFFER {
+                self.fail_node(node, "len takes a buffer")
+                return Val { id: 0, ty: TY_U32 }
+            }
+            id := self.m.array_length(self.ids[slot - 1], 0)
+            return Val { id: id, ty: TY_U32 }
+        }
+        when name == String("global_id") {
+            return self.builtin_value(0, node)
+        }
+        when name == String("local_id") {
+            return self.builtin_value(1, node)
+        }
+        when name == String("group_id") {
+            return self.builtin_value(2, node)
+        }
+        when name == String("hash2d") {
+            return self.gen_hash2d(node)
+        }
+        when name == String("hash3d") {
+            return self.gen_hash3d(node)
+        }
+        when name == String("sqrt") { return self.gen_fmath1(node, 0) }
+        when name == String("abs") { return self.gen_fmath1(node, 1) }
+        when name == String("floor") { return self.gen_fmath1(node, 2) }
+        when name == String("sin") { return self.gen_fmath1(node, 3) }
+        when name == String("cos") { return self.gen_fmath1(node, 4) }
+        when name == String("min") { return self.gen_fmath2(node, 0) }
+        when name == String("max") { return self.gen_fmath2(node, 1) }
+        when name == String("clamp") { return self.gen_fclamp(node) }
+        self.fail_node(node, "unknown function (the builtins are global_id, local_id, group_id, len, hash2d, hash3d, sqrt, abs, floor, sin, cos, min, max, clamp)")
+        return Val { id: 0, ty: TY_U32 }
+    }
+
+    fun gen_fmath1(mut self, node: u64, which: i32) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b != 0 {
+            self.fail_node(node, "expected 1 f32 argument")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        v := self.gen_expr(n.a)
+        when v.ty != TY_F32 {
+            self.fail_node(node, "expected f32 argument")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id := when which == 0 { self.m.fsqrt(v.id) }
+            else when which == 1 { self.m.fabs(v.id) }
+            else when which == 2 { self.m.ffloor(v.id) }
+            else when which == 3 { self.m.fsin(v.id) }
+            else { self.m.fcos(v.id) }
+        return Val { id: id, ty: TY_F32 }
+    }
+
+    fun gen_fmath2(mut self, node: u64, which: i32) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c != 0 {
+            self.fail_node(node, "expected 2 f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        a := self.gen_expr(n.a)
+        b := self.gen_expr(n.b)
+        when a.ty != TY_F32 || b.ty != TY_F32 {
+            self.fail_node(node, "expected f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        id := when which == 0 { self.m.fmin(a.id, b.id) } else { self.m.fmax(a.id, b.id) }
+        return Val { id: id, ty: TY_F32 }
+    }
+
+    fun gen_fclamp(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value != 0 {
+            self.fail_node(node, "clamp takes 3 f32 arguments: clamp(x, lo, hi)")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        x := self.gen_expr(n.a)
+        lo := self.gen_expr(n.b)
+        hi := self.gen_expr(n.c)
+        when x.ty != TY_F32 || lo.ty != TY_F32 || hi.ty != TY_F32 {
+            self.fail_node(node, "clamp expects f32 arguments")
+            return Val { id: 0, ty: TY_F32 }
+        }
+        return Val { id: self.m.fclamp(x.id, lo.id, hi.id), ty: TY_F32 }
+    }
+
+    fun gen_hash_mix(mut self, initial: u32) -> Val {
+        c_mul := self.m.const_u32(1274126177)
+        s13 := self.m.const_u32(13)
+        s16 := self.m.const_u32(16)
+        shr13 := self.m.shr(initial, s13)
+        x1 := self.m.xor(initial, shr13)
+        m1 := self.m.mul(x1, c_mul)
+        shr16 := self.m.shr(m1, s16)
+        final_h := self.m.xor(m1, shr16)
+        return Val { id: final_h, ty: TY_U32 }
+    }
+
+    fun gen_hash2d(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value != 0 {
+            self.fail_node(node, "hash2d takes 3 u32 arguments: hash2d(x, z, seed)")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        vx := self.gen_expr(n.a)
+        vz := self.gen_expr(n.b)
+        vseed := self.gen_expr(n.c)
+        when vx.ty != TY_U32 || vz.ty != TY_U32 || vseed.ty != TY_U32 {
+            self.fail_node(node, "hash2d expects u32 arguments")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        c1 := self.m.const_u32(374761393)
+        c2 := self.m.const_u32(668265263)
+        px := self.m.mul(vx.id, c1)
+        pz := self.m.mul(vz.id, c2)
+        h0 := self.m.xor(vseed.id, px)
+        h1 := self.m.xor(h0, pz)
+        return self.gen_hash_mix(h1)
+    }
+
+    fun gen_hash3d(mut self, node: u64) -> Val {
+        n := self.nodes[node]
+        when n.a == 0 || n.b == 0 || n.c == 0 || n.value == 0 {
+            self.fail_node(node, "hash3d takes 4 u32 arguments: hash3d(x, y, z, seed)")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        vx := self.gen_expr(n.a)
+        vy := self.gen_expr(n.b)
+        vz := self.gen_expr(n.c)
+        vseed := self.gen_expr(n.value)
+        when vx.ty != TY_U32 || vy.ty != TY_U32 || vz.ty != TY_U32 || vseed.ty != TY_U32 {
+            self.fail_node(node, "hash3d expects u32 arguments")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        c1 := self.m.const_u32(374761393)
+        c2 := self.m.const_u32(668265263)
+        c3 := self.m.const_u32(2147483647)
+        px := self.m.mul(vx.id, c1)
+        py := self.m.mul(vy.id, c2)
+        pz := self.m.mul(vz.id, c3)
+        h0 := self.m.xor(vseed.id, px)
+        h1 := self.m.xor(h0, py)
+        h2 := self.m.xor(h1, pz)
+        return self.gen_hash_mix(h2)
+    }
+
+    fun builtin_value(mut self, which: u32, node: u64) -> Val {
+        when self.nodes[node].a != 0 {
+            self.fail_node(node, "builtins take no arguments")
+            return Val { id: 0, ty: TY_U32 }
+        }
+        variable := self.builtin_var(which)
+        pointer := self.m.component(variable, 0)
+        id := self.m.load_u32(pointer)
+        return Val { id: id, ty: TY_U32 }
+    }
+
+    // The input variable of a builtin, created on first use and listed in the entry point's interface.
+    fun builtin_var(mut self, which: u32) -> u32 {
+        when which == 0 {
+            when self.gid_var == 0 {
+                self.gid_var = self.m.global_invocation_id()
+                self.ifaces.push(self.gid_var)
+            }
+            return self.gid_var
+        }
+        when which == 1 {
+            when self.lid_var == 0 {
+                self.lid_var = self.m.local_invocation_id()
+                self.ifaces.push(self.lid_var)
+            }
+            return self.lid_var
+        }
+        when self.wid_var == 0 {
+            self.wid_var = self.m.workgroup_id()
+            self.ifaces.push(self.wid_var)
+        }
+        return self.wid_var
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Code generation: statements
+
+    fun gen_block(mut self, first: u64) {
+        saved := self.names.len()
+        mut current := first
+        while current != 0 && !self.failed {
+            self.gen_statement(current)
+            current = self.nodes[current].next
+        }
+        self.truncate_names(saved)
+    }
+
+    fun gen_statement(mut self, node: u64) {
+        n := self.nodes[node]
+        when n.kind == NK_DECL {
+            self.gen_decl(node)
+        } else when n.kind == NK_ASSIGN {
+            self.gen_assign(node)
+        } else when n.kind == NK_STORE {
+            self.gen_store(node)
+        } else when n.kind == NK_IF {
+            self.gen_if(node)
+        } else when n.kind == NK_WHILE {
+            self.gen_while(node)
+        } else when n.kind == NK_SHARED {
+            self.gen_shared(node)
+        } else when n.kind == NK_CALL_STMT {
+            self.gen_call_statement(node)
+        } else {
+            self.fail_node(node, "statement expected")
+        }
+    }
+
+    fun gen_decl(mut self, node: u64) {
+        n := self.nodes[node]
+        value := self.gen_expr(n.a)
+        when self.failed {
+            return
+        }
+        declared := n.value as u32
+        when declared != TY_INFER && declared != value.ty {
+            self.fail_node(node, "the value does not have the declared type")
+            return
+        }
+        name := self.tok_text(n.token)
+        when n.c == 1 {
+            pointer := self.var_of[node] as u32
+            self.store_local(pointer, value)
+            self.add_name(name, NAME_MUT, pointer, value.ty)
+        } else {
+            self.add_name(name, NAME_VALUE, value.id, value.ty)
+        }
+    }
+
+    fun gen_assign(mut self, node: u64) {
+        n := self.nodes[node]
+        slot := self.lookup(self.tok_text(n.token))
+        when slot == 0 {
+            self.fail_node(node, "unknown name")
+            return
+        }
+        when self.kinds[slot - 1] != NAME_MUT {
+            self.fail_node(node, "only mut locals can be assigned")
+            return
+        }
+        value := self.gen_expr(n.a)
+        when self.failed {
+            return
+        }
+        when value.ty != self.types[slot - 1] {
+            self.fail_node(node, "the assigned value has a different type")
+            return
+        }
+        self.store_local(self.ids[slot - 1], value)
+    }
+
+    fun gen_store(mut self, node: u64) {
+        n := self.nodes[node]
+        slot := self.lookup(self.tok_text(n.token))
+        when slot == 0 {
+            self.fail_node(node, "unknown name")
+            return
+        }
+        kind := self.kinds[slot - 1]
+        array := self.ids[slot - 1]
+        elem := self.types[slot - 1]
+        when kind != NAME_BUFFER && kind != NAME_SHARED {
+            self.fail_node(node, "only buffers and shared arrays can be stored into by index")
+            return
+        }
+        index := self.gen_expr(n.a)
+        when self.failed {
+            return
+        }
+        when index.ty != TY_U32 {
+            self.fail_node(node, "an index must be u32")
+            return
+        }
+        value := self.gen_expr(n.b)
+        when self.failed {
+            return
+        }
+        when kind == NAME_SHARED {
+            when value.ty != elem {
+                self.fail_node(node, "the stored value does not match the element type of the shared array")
+                return
+            }
+            when elem == TY_F32 {
+                pointer := self.m.shared_element_f32(array, index.id)
+                self.m.store_f32(pointer, value.id)
+                return
+            }
+            pointer := self.m.shared_element(array, index.id)
+            self.m.store_u32(pointer, value.id)
+            return
+        }
+        when value.ty != elem {
+            self.fail_node(node, "the stored value does not match the element type of the buffer")
+            return
+        }
+        when elem == TY_F32 {
+            pointer := self.m.element_f32(array, index.id)
+            self.m.store_f32(pointer, value.id)
+        } else {
+            pointer := self.m.element(array, index.id)
+            self.m.store_u32(pointer, value.id)
+        }
+    }
+
+    fun gen_if(mut self, node: u64) {
+        n := self.nodes[node]
+        cond := self.gen_expr(n.a)
+        when self.failed {
+            return
+        }
+        when cond.ty != TY_BOOL {
+            self.fail_node(node, "a when condition must be bool")
+            return
+        }
+        then_label := self.m.new_id()
+        merge := self.m.new_id()
+        mut else_label: u32 = 0
+        mut false_target: u32 = merge
+        when n.c != 0 {
+            else_label = self.m.new_id()
+            false_target = else_label
+        }
+        self.m.selection_merge(merge)
+        self.m.branch_if(cond.id, then_label, false_target)
+        self.m.label_id(then_label)
+        self.gen_block(n.b)
+        self.m.branch(merge)
+        when n.c != 0 {
+            self.m.label_id(else_label)
+            self.gen_block(n.c)
+            self.m.branch(merge)
+        }
+        self.m.label_id(merge)
+    }
+
+    fun gen_while(mut self, node: u64) {
+        n := self.nodes[node]
+        header := self.m.new_id()
+        body := self.m.new_id()
+        next := self.m.new_id()
+        exit := self.m.new_id()
+        self.m.branch(header)
+        self.m.label_id(header)
+        cond := self.gen_expr(n.a)
+        when self.failed {
+            return
+        }
+        when cond.ty != TY_BOOL {
+            self.fail_node(node, "a while condition must be bool")
+            return
+        }
+        self.m.loop_merge(exit, next)
+        self.m.branch_if(cond.id, body, exit)
+        self.m.label_id(body)
+        self.gen_block(n.b)
+        self.m.branch(next)
+        self.m.label_id(next)
+        self.m.branch(header)
+        self.m.label_id(exit)
+    }
+
+    fun gen_call_statement(mut self, node: u64) {
+        when self.tok_text(self.nodes[node].token) == String("barrier") {
+            self.m.barrier_workgroup()
+            return
+        }
+        self.fail_node(node, "the only statement call is barrier()")
+    }
+
+    fun gen_shared(mut self, node: u64) {
+        n := self.nodes[node]
+        ty := n.value as u32
+        when ty == TY_F32 {
+            variable := self.m.shared_f32(n.a as u32)
+            self.add_name(self.tok_text(n.token), NAME_SHARED, variable, TY_F32)
+            return
+        }
+        when ty != TY_U32 {
+            self.fail_node(node, "shared arrays hold u32 or f32 values")
+            return
+        }
+        variable := self.m.shared_u32(n.a as u32)
+        self.add_name(self.tok_text(n.token), NAME_SHARED, variable, TY_U32)
+    }
+
+    // Every mutable local becomes a function variable. Those variables must be the first instructions of the
+    // entry block, so they are created here, before the body is generated.
+    fun collect_mut(mut self, first: u64) {
+        mut current := first
+        while current != 0 {
+            n := self.nodes[current]
+            when n.kind == NK_DECL && n.c == 1 {
+                mut variable: u32 = 0
+                when n.value as u32 == TY_F32 {
+                    zero := self.m.const_f32_bits(0)
+                    variable = self.m.local_f32(zero)
+                } else {
+                    zero := self.m.const_u32(0)
+                    variable = self.m.local_u32(zero)
+                }
+                self.var_of.set(current, variable as u64)
+            }
+            when n.kind == NK_IF {
+                self.collect_mut(n.b)
+                when n.c != 0 {
+                    self.collect_mut(n.c)
+                }
+            }
+            when n.kind == NK_WHILE {
+                self.collect_mut(n.b)
+            }
+            current = n.next
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Code generation: the kernel
+
+    fun gen_kernel(mut self, k: u64) {
+        kernel := self.nodes[k]
+        main := self.m.begin_main()
+        mut p := kernel.a
+        mut binding: u32 = 0
+        while p != 0 && !self.failed {
+            param := self.nodes[p]
+            name := self.tok_text(param.token)
+            elem := param.value as u32
+            mut variable: u32 = 0
+            when elem == TY_F32 {
+                variable = self.m.storage_buffer_f32(binding)
+            } else {
+                variable = self.m.storage_buffer(binding)
+            }
+            self.add_name(name, NAME_BUFFER, variable, elem)
+            binding += 1
+            p = param.next
+        }
+        self.bindings = binding
+        while self.var_of.len() < self.nodes.len() {
+            self.var_of.push(0)
+        }
+        self.collect_mut(kernel.b)
+        self.gen_block(kernel.b)
+        self.m.ret()
+        self.m.end_function()
+        self.m.entry_point(main, self.ifaces.clone(), 64)
+    }
+}
+
+// Compiles one kernel. On success `error` is empty and `words` is the SPIR-V module; `bindings` is the number of
+// storage buffers, bound at 0 .. bindings-1 in parameter order.
+pub fun compile(source: String) -> Compiled {
+    mut c := Compiler::new(source)
+    c.lex()
+    when !c.failed {
+        kernel := c.parse_kernel()
+        when !c.failed {
+            c.gen_kernel(kernel)
+        }
+    }
+    when c.failed {
+        return Compiled { words: Vec<u32>(), bindings: 0, error: c.message.clone() }
+    }
+    bindings := c.bindings
+    words := c.m.finish()
+    return Compiled { words: words, bindings: bindings, error: String("") }
+}
